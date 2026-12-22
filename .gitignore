@@ -1,0 +1,17 @@
+# Android build outputs and local paths
+.gradle/
+build/
+app/build/
+app/.cxx/
+local.properties
+*.apk
+*.aab
+*.ap_
+
+# Fetched third-party vendor binaries and RKNN models (reproducible via scripts/fetch_third_party.sh)
+app/src/main/jniLibs/arm64-v8a/librknnrt.so
+app/src/main/jniLibs/arm64-v8a/librga.so
+app/src/main/cpp/third_party/
+app/src/main/assets/models/*.rknn
+app/src/main/assets/test_images/bus.jpg
+app/src/main/assets/labels/coco_80_labels_list.txt

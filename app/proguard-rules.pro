@@ -1,0 +1,1 @@
+-keep class com.opi5p.rknnyolo.nativebridge.RknnNativeBridge { *; }
