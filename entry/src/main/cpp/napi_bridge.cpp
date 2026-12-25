@@ -14,6 +14,7 @@
 #include "ohos_log.h"
 #include "rknn_contract.h"
 #include "rknn_engine.h"
+#include "rknn_ocr_engine.h"
 
 namespace {
 
@@ -28,6 +29,7 @@ constexpr const char* kLogTag = "RknnYoloNapi";
 
 std::mutex g_table_mutex;
 std::unordered_map<int32_t, std::shared_ptr<RknnEngine>> g_engines;
+std::unordered_map<int32_t, std::shared_ptr<rknn_yolo::RknnOcrEngine>> g_ocr_engines;
 int32_t g_next_handle = 1;
 
 std::mutex g_init_error_mutex;
@@ -617,6 +619,226 @@ napi_value NapiRunBenchmarkRgba(napi_env env, napi_callback_info info) {
     return promise;
 }
 
+
+// ---- PP-OCRv4 RKNN NAPI bindings ----
+int32_t RegisterOcrEngine(std::shared_ptr<rknn_yolo::RknnOcrEngine> engine) {
+    std::lock_guard<std::mutex> lock(g_table_mutex);
+    int32_t h = g_next_handle++;
+    if (h <= 0) {
+        g_next_handle = 1;
+        h = g_next_handle++;
+    }
+    g_ocr_engines[h] = std::move(engine);
+    return h;
+}
+
+std::shared_ptr<rknn_yolo::RknnOcrEngine> LookupOcrEngine(int32_t handle) {
+    if (handle <= 0) return nullptr;
+    std::lock_guard<std::mutex> lock(g_table_mutex);
+    auto it = g_ocr_engines.find(handle);
+    return (it != g_ocr_engines.end()) ? it->second : nullptr;
+}
+
+void RemoveOcrEngine(int32_t handle) {
+    std::shared_ptr<rknn_yolo::RknnOcrEngine> removed;
+    {
+        std::lock_guard<std::mutex> lock(g_table_mutex);
+        auto it = g_ocr_engines.find(handle);
+        if (it != g_ocr_engines.end()) {
+            removed = std::move(it->second);
+            g_ocr_engines.erase(it);
+        }
+    }
+}
+
+std::string EscapeJsonString(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c < 0x20) out += ' ';
+        else out += static_cast<char>(c);
+    }
+    return out;
+}
+
+struct InitOcrWorkData {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::string det_path;
+    std::string rec_path;
+    std::string dict_path;
+    int32_t handle = 0;
+};
+
+void ExecuteInitOcr(napi_env /*env*/, void* raw) {
+    auto* data = static_cast<InitOcrWorkData*>(raw);
+    auto engine = std::make_shared<rknn_yolo::RknnOcrEngine>();
+    std::string err;
+    if (engine->Init(data->det_path, data->rec_path, data->dict_path, err)) {
+        data->handle = RegisterOcrEngine(std::move(engine));
+    } else {
+        SetInitError(err);
+        RKNN_LOGE(kLogTag, "initOcrEngine failed: %s", err.c_str());
+    }
+}
+
+void CompleteInitOcr(napi_env env, napi_status /*status*/, void* raw) {
+    auto* data = static_cast<InitOcrWorkData*>(raw);
+    napi_value val = nullptr;
+    napi_create_int32(env, data->handle, &val);
+    napi_resolve_deferred(env, data->deferred, val);
+    napi_delete_async_work(env, data->work);
+    delete data;
+}
+
+napi_value NapiInitOcrEngine(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+
+    napi_deferred deferred = nullptr;
+    napi_value promise = nullptr;
+    napi_create_promise(env, &deferred, &promise);
+
+    std::string det_path, rec_path, dict_path;
+    if (argc < 3 ||
+        !ReadStringArg(env, args[0], &det_path) ||
+        !ReadStringArg(env, args[1], &rec_path) ||
+        !ReadStringArg(env, args[2], &dict_path)) {
+        napi_value zero = nullptr;
+        napi_create_int32(env, 0, &zero);
+        napi_resolve_deferred(env, deferred, zero);
+        return promise;
+    }
+
+    auto* data = new InitOcrWorkData();
+    data->deferred = deferred;
+    data->det_path = std::move(det_path);
+    data->rec_path = std::move(rec_path);
+    data->dict_path = std::move(dict_path);
+
+    napi_value work_name = MakeNapiString(env, "RknnInitOcrEngine");
+    napi_create_async_work(env, nullptr, work_name, ExecuteInitOcr, CompleteInitOcr, data, &data->work);
+    napi_queue_async_work(env, data->work);
+    return promise;
+}
+
+napi_value NapiReleaseOcrEngine(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t handle = 0;
+    if (argc >= 1 && napi_get_value_int32(env, args[0], &handle) == napi_ok) {
+        RemoveOcrEngine(handle);
+    }
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+struct OcrDetectWorkData {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::shared_ptr<rknn_yolo::RknnOcrEngine> engine;
+    std::vector<uint8_t> yuv;
+    int32_t width = 0;
+    int32_t height = 0;
+    int32_t rotation_deg = 0;
+    bool mirror_h = false;
+    int32_t row_stride = 0;
+    bool is_nv12 = false;
+    float min_rec_score = 0.50f;
+    std::string json_out;
+};
+
+void ExecuteOcrDetect(napi_env /*env*/, void* raw) {
+    auto* data = static_cast<OcrDetectWorkData*>(raw);
+    if (!data->engine) {
+        data->json_out = "{\"ok\":false,\"error\":\"Invalid OCR handle\",\"items\":[]}";
+        return;
+    }
+    auto res = data->engine->DetectYuv420Sp(
+        data->yuv.data(), data->yuv.size(),
+        data->width, data->height, data->row_stride, data->is_nv12,
+        data->rotation_deg, data->mirror_h, data->min_rec_score, 8);
+    char hdr[192];
+    std::snprintf(hdr, sizeof(hdr),
+                  "{\"ok\":%s,\"detMs\":%.2f,\"recMs\":%.2f,\"totalMs\":%.2f,\"items\":[",
+                  res.ok ? "true" : "false", res.det_ms, res.rec_ms, res.total_ms);
+    std::string out(hdr);
+    for (size_t i = 0; i < res.items.size(); ++i) {
+        const auto& it = res.items[i];
+        if (i > 0) out += ",";
+        char box_buf[192];
+        std::snprintf(box_buf, sizeof(box_buf),
+                      "{\"left\":%.4f,\"top\":%.4f,\"right\":%.4f,\"bottom\":%.4f,\"detScore\":%.3f,\"score\":%.3f,\"text\":\"",
+                      it.left, it.top, it.right, it.bottom, it.det_score, it.rec_score);
+        out += box_buf;
+        out += EscapeJsonString(it.text);
+        out += "\"}";
+    }
+    out += "]}";
+    data->json_out = std::move(out);
+}
+
+void CompleteOcrDetect(napi_env env, napi_status /*status*/, void* raw) {
+    auto* data = static_cast<OcrDetectWorkData*>(raw);
+    napi_resolve_deferred(env, data->deferred, MakeNapiString(env, data->json_out));
+    napi_delete_async_work(env, data->work);
+    delete data;
+}
+
+napi_value NapiDetectOcrYuv420Sp(napi_env env, napi_callback_info info) {
+    size_t argc = 9;
+    napi_value args[9] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+
+    napi_deferred deferred = nullptr;
+    napi_value promise = nullptr;
+    napi_create_promise(env, &deferred, &promise);
+
+    int32_t handle = 0, width = 0, height = 0, rot = 0, row_stride = 0;
+    bool mirror_h = false, is_nv12 = false;
+    double min_score = 0.50;
+    std::vector<uint8_t> yuv;
+
+    if (argc < 9 ||
+        napi_get_value_int32(env, args[0], &handle) != napi_ok ||
+        !ReadBufferBytes(env, args[1], &yuv) ||
+        napi_get_value_int32(env, args[2], &width) != napi_ok ||
+        napi_get_value_int32(env, args[3], &height) != napi_ok ||
+        napi_get_value_int32(env, args[4], &rot) != napi_ok ||
+        napi_get_value_bool(env, args[5], &mirror_h) != napi_ok ||
+        napi_get_value_int32(env, args[6], &row_stride) != napi_ok ||
+        napi_get_value_bool(env, args[7], &is_nv12) != napi_ok ||
+        napi_get_value_double(env, args[8], &min_score) != napi_ok) {
+        napi_resolve_deferred(env, deferred, MakeNapiString(env, "{\"ok\":false,\"error\":\"Invalid OCR args\",\"items\":[]}"));
+        return promise;
+    }
+
+    auto* data = new OcrDetectWorkData();
+    data->deferred = deferred;
+    data->engine = LookupOcrEngine(handle);
+    data->yuv = std::move(yuv);
+    data->width = width;
+    data->height = height;
+    data->rotation_deg = rot;
+    data->mirror_h = mirror_h;
+    data->row_stride = row_stride;
+    data->is_nv12 = is_nv12;
+    data->min_rec_score = static_cast<float>(min_score);
+
+    napi_value work_name = MakeNapiString(env, "RknnDetectOcrYuv420Sp");
+    napi_create_async_work(env, nullptr, work_name, ExecuteOcrDetect, CompleteOcrDetect, data, &data->work);
+    napi_queue_async_work(env, data->work);
+    return promise;
+}
+
 EXTERN_C_START
 static napi_value InitModule(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
@@ -628,6 +850,9 @@ static napi_value InitModule(napi_env env, napi_value exports) {
         {"detectYuv420Sp", nullptr, NapiDetectYuv420Sp, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"detectRgba", nullptr, NapiDetectRgba, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"runBenchmarkRgba", nullptr, NapiRunBenchmarkRgba, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"initOcrEngine", nullptr, NapiInitOcrEngine, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"releaseOcrEngine", nullptr, NapiReleaseOcrEngine, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"detectOcrYuv420Sp", nullptr, NapiDetectOcrYuv420Sp, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

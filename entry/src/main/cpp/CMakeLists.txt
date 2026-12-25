@@ -23,6 +23,8 @@ add_library(rknn_yolo_napi SHARED
     rknn_engine.cpp
     rga_preprocessor.cpp
     yolo_postprocess.cpp
+    ocr_postprocess.cpp
+    rknn_ocr_engine.cpp
 )
 
 target_include_directories(rknn_yolo_napi PRIVATE

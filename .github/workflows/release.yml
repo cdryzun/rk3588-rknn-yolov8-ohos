@@ -76,6 +76,12 @@ jobs:
             entry/src/main/cpp/tests/test_yolo_postprocess.cpp \
             entry/src/main/cpp/yolo_postprocess.cpp \
             -o /tmp/test_yolo_postprocess
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+            -I entry/src/main/cpp \
+            entry/src/main/cpp/tests/test_ocr_postprocess.cpp \
+            entry/src/main/cpp/ocr_postprocess.cpp \
+            -o /tmp/test_ocr_postprocess
+          /tmp/test_ocr_postprocess
           /tmp/test_yolo_postprocess
           python3 -m unittest discover -s scripts/tests -p "test_*.py" -v
           python3 scripts/verify_rknn_hap_hil.py --self-test
@@ -99,7 +105,12 @@ jobs:
           HAP="entry/build/default/outputs/default/entry-default-unsigned.hap"
           test -f "${HAP}"
           unzip -l "${HAP}" | grep -q "libs/arm64-v8a/librknn_yolo_napi.so"
+          unzip -l "${HAP}" | grep -q "resources/rawfile/models/yolo11s_rk3588_i8.rknn"
+          unzip -l "${HAP}" | grep -q "resources/rawfile/models/yolo11s_rk3588_fp16.rknn"
           unzip -l "${HAP}" | grep -q "resources/rawfile/models/yolov8n_rk3588_i8.rknn"
+          unzip -l "${HAP}" | grep -q "resources/rawfile/models/ppocrv4_det_rk3588.rknn"
+          unzip -l "${HAP}" | grep -q "resources/rawfile/models/ppocrv6_medium_rec_logits_rk3588.rknn"
+          unzip -l "${HAP}" | grep -q "resources/rawfile/labels/ppocr_keys_v6_18710.txt"
           unzip -l "${HAP}" | grep -q "resources/rawfile/test_images/bus.jpg"
           TMP_SO="$(mktemp -d)"
           unzip -p "${HAP}" "libs/arm64-v8a/librknn_yolo_napi.so" > "${TMP_SO}/librknn_yolo_napi.so"
@@ -122,7 +133,8 @@ jobs:
           tar -czf dist/rk3588-rknn-yolov8-ohos-hil-tools.tar.gz \
             scripts/verify_rknn_hap_hil.py \
             scripts/build_and_sign.sh \
-            README.md
+            README.md \
+            README_en.md
           (
             cd dist
             sha256sum "${HAP_NAME}" rk3588-rknn-yolov8-ohos-hil-tools.tar.gz > SHA256SUMS.txt

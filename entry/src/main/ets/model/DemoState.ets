@@ -1,4 +1,9 @@
 import {
+  DEFAULT_MODEL_ID,
+  ModelPresetId,
+  getModelPreset
+} from "./AssetExtractor";
+import {
   Detection,
   NpuCoreMode,
   PreprocessBackend,
@@ -12,6 +17,8 @@ export type PhaseKind = "initializing" | "camera" | "benchmark_running" | "bench
 export interface LaunchOptions {
   mode: LaunchMode;
   coreMode: NpuCoreMode;
+  modelId: ModelPresetId;
+  ocrEnabled: boolean;
   warmupRuns: number;
   timedRuns: number;
   confThreshold: number;
@@ -43,7 +50,7 @@ export interface BenchmarkSummary {
 
 export const DEFAULT_WARMUP_RUNS = 5;
 export const DEFAULT_TIMED_RUNS = 30;
-export const DEFAULT_CONF_THRESHOLD = 0.25;
+export const DEFAULT_CONF_THRESHOLD = 0.30;
 export const DEFAULT_NMS_THRESHOLD = 0.45;
 
 export const CORE_MODE_CYCLE: NpuCoreMode[] = [
@@ -54,18 +61,40 @@ export const CORE_MODE_CYCLE: NpuCoreMode[] = [
   NpuCoreMode.AUTO
 ];
 
-export const CONF_THRESHOLD_CYCLE: number[] = [0.25, 0.40, 0.55, 0.15];
+export const CONF_THRESHOLD_CYCLE: number[] = [0.30, 0.45, 0.25, 0.15];
+export const MODEL_PRESET_CYCLE: ModelPresetId[] = ["yolo11s_fp16", "yolo11s", "yolov8n"];
 export const ROTATION_OVERRIDE_CYCLE: number[] = [-1, 0, 90, 180, 270];
 
 export function defaultLaunchOptions(): LaunchOptions {
   return {
     mode: "camera",
     coreMode: NpuCoreMode.CORE_0_1_2,
+    modelId: DEFAULT_MODEL_ID,
+    ocrEnabled: true,
     warmupRuns: DEFAULT_WARMUP_RUNS,
     timedRuns: DEFAULT_TIMED_RUNS,
     confThreshold: DEFAULT_CONF_THRESHOLD,
     autoExit: false
   };
+}
+
+export function parseModelPreset(raw: string | undefined): ModelPresetId {
+  if (!raw) {
+    return DEFAULT_MODEL_ID;
+  }
+  const s = raw.trim().toLowerCase();
+  if (s === "yolov8n" || s === "v8n" || s === "8n") {
+    return "yolov8n";
+  }
+  if (s === "yolo11s" || s === "11s" || s === "yolo11s_i8") {
+    return "yolo11s";
+  }
+  return "yolo11s_fp16";
+}
+
+export function nextModelPreset(current: ModelPresetId): ModelPresetId {
+  const idx = MODEL_PRESET_CYCLE.indexOf(current);
+  return idx < 0 ? MODEL_PRESET_CYCLE[0] : MODEL_PRESET_CYCLE[(idx + 1) % MODEL_PRESET_CYCLE.length];
 }
 
 export function parseLaunchMode(raw: string | undefined): LaunchMode {
@@ -87,6 +116,17 @@ export function parseLaunchOptionsFromParams(params: Record<string, Object> | un
   const coreVal = params["core_mode"];
   if (typeof coreVal === "string") {
     opts.coreMode = parseCoreMode(coreVal);
+  }
+  const modelVal = params["model"];
+  if (typeof modelVal === "string") {
+    opts.modelId = parseModelPreset(modelVal);
+  }
+  const ocrVal = params["ocr"];
+  if (typeof ocrVal === "boolean") {
+    opts.ocrEnabled = ocrVal;
+  } else if (typeof ocrVal === "string") {
+    const low = ocrVal.trim().toLowerCase();
+    opts.ocrEnabled = !(low === "false" || low === "0" || low === "off" || low === "no");
   }
   const warmupVal = params["warmup"];
   if (typeof warmupVal === "number" && isFinite(warmupVal)) {
@@ -146,10 +186,12 @@ export function nextRotationOverride(current: number): number {
   return idx < 0 ? -1 : ROTATION_OVERRIDE_CYCLE[(idx + 1) % ROTATION_OVERRIDE_CYCLE.length];
 }
 
-export function formatModelHudLine(m: ModelSummary): string {
-  const parts: string[] = [`${m.inputWidth}x${m.inputHeight} ${m.quant}`];
+export function formatModelHudLine(m: ModelSummary, modelId: ModelPresetId = DEFAULT_MODEL_ID): string {
+  const preset = getModelPreset(modelId);
+  const parts: string[] = [`${preset.displayName} (${m.inputWidth}x${m.inputHeight})`];
   if (m.sdkVersion.length > 0) {
-    parts.push(`SDK ${m.sdkVersion}`);
+    const shortSdk = m.sdkVersion.split(" ")[0];
+    parts.push(`SDK ${shortSdk}`);
   }
   if (m.driverVersion.length > 0) {
     parts.push(`DRV ${m.driverVersion}`);

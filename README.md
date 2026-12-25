@@ -1,4 +1,6 @@
-# RK3588 OpenHarmony RKNN YOLOv8n 实时目标检测应用
+# RK3588 OpenHarmony RKNN YOLO + PP-OCR 实时检测应用
+
+简体中文 | [English](README_en.md)
 
 面向 Orange Pi 5 Plus（RK3588）OpenHarmony 标准系统的端侧 YOLOv8n INT8 目标检测验证应用（包名 `com.opi5p.rknnyolo`，入口 `EntryAbility`），基于 [rk3588-rknn-yolov8-android](https://github.com/cdryzun/rk3588-rknn-yolov8-android) 的 C++17 推理与后处理核心移植。
 
@@ -54,6 +56,9 @@ flowchart LR
 | `bus.jpg` 基准 (`CORE_0`, 30 runs) | `CPU_FALLBACK` | **23.29 FPS** | 21.50 ms | 1.67 ms | 5 目标（1 bus + 4 person） |
 | `bus.jpg` 基准 (`CORE_0_1_2`, 30 runs) | `CPU_FALLBACK` | **24.73 FPS** | 21.05 ms | 1.43 ms | 5 目标（1 bus + 4 person） |
 | `bus.jpg` 基准 (`POOL_3_CORES`, 30~60 runs) | `CPU_FALLBACK` | **111.97 ~ 114.99 FPS** | 23.1 ~ 24.1 ms | 1.8 ~ 2.3 ms | 5 目标；NPU 负载峰值 `Core0: 40%, Core1: 41%, Core2: 39%` |
+| `bus.jpg` 基准 (`YOLO11s INT8`, `POOL_3_CORES`, 30 runs) | `CPU_FALLBACK` | **66.44 FPS** | 41.39 ms | 2.44 ms | 5 目标（bus `0.95` + 4 person `0.62~0.91`） |
+| OV13855 实时双引擎 (`YOLO11s FP16` + `PP-OCRv4 det` / `PP-OCRv6 medium rec`, `640x480` + 时序稳定) | `CPU_FALLBACK` | **5.5 ~ 7.1 FPS** | YOLO `80 ~ 109 ms` / OCR `155 ~ 215 ms` | 2 ~ 7 ms | 同屏准确识别 `cup 0.69`、`cell phone 0.54~0.69` 与多行联动 `OCR: Merry Christmes 0.98`（逐字还原贺卡实印拼写） |
+| OV13855 实时预览 (`YOLO11s INT8`, `CORE_0_1_2`, `640x480` + 时序稳定) | `CPU_FALLBACK` | **8.1 ~ 8.6 FPS** | 36.8 ~ 40.3 ms | 1.3 ~ 2.5 ms | 预览与推理 `270°` 同步正显，支持 `11s/8n` 零闪断热切换与 `Stab` 滤波 |
 | OV13855 实时预览 (`CORE_0_1_2`, `640x480` 共享预览/推理流) | `CPU_FALLBACK` | **8.1 ~ 9.8 FPS** | 20.5 ~ 21.7 ms | 1.6 ms | 预览与推理双路 `270°` 同步正显，检测框像素级对齐 |
 
 说明：上述数据为板端 `/dev/rga` 保持默认 `0660` 权限（`CPU_FALLBACK`）下的实测值；若系统镜像在 `ueventd` 中对应用开放 `/dev/rga`，预处理将自动切换至 `RGA` 硬件加速，实时摄像头端到端帧率可进一步提升。
@@ -81,7 +86,11 @@ flowchart LR
 验证落盘：
 
 ```bash
-ls -lh entry/src/main/resources/rawfile/models/yolov8n_rk3588_i8.rknn \
+ls -lh entry/src/main/resources/rawfile/models/yolo11s_rk3588_fp16.rknn \
+       entry/src/main/resources/rawfile/models/yolo11s_rk3588_i8.rknn \
+       entry/src/main/resources/rawfile/models/yolov8n_rk3588_i8.rknn \
+       entry/src/main/resources/rawfile/models/ppocrv4_det_rk3588.rknn \
+       entry/src/main/resources/rawfile/models/ppocrv6_medium_rec_logits_rk3588.rknn \
        entry/src/main/resources/rawfile/test_images/bus.jpg \
        entry/src/main/cpp/third_party/rknn/include/rknn_api.h
 ```
@@ -143,6 +152,8 @@ hdc shell "aa start -a EntryAbility -b com.opi5p.rknnyolo \
 | 参数名 | `aa start` 标志 | 默认值 | 说明 |
 | :--- | :---: | :--- | :--- |
 | `mode` | `--ps` | `camera` | `camera`（实时摄像头推理）或 `benchmark`（`bus.jpg` 压测） |
+| `model` | `--ps` | `yolo11s_fp16` | `yolo11s_fp16`（零量化掉点默认）/ `yolo11s`（INT8）/ `yolov8n`（轻量高帧率），支持 UI 零闪断热切换 |
+| `ocr` | `--ps` | `true` | `true`（同步运行 RKNN `PP-OCRv4 det + PP-OCRv6 medium rec` 文本检测识别与多行块联动）或 `false` |
 | `core_mode` | `--ps` | `CORE_0_1_2` | `AUTO` / `CORE_0` / `CORE_0_1` / `CORE_0_1_2` / `POOL_3_CORES` |
 | `warmup` | `--pi` | `5` | 基准预热次数 |
 | `runs` | `--pi` | `30` | 基准计时次数 |
@@ -164,6 +175,10 @@ g++ -std=c++17 -O2 -Wall -Wextra -I entry/src/main/cpp \
   entry/src/main/cpp/tests/test_yolo_postprocess.cpp \
   entry/src/main/cpp/yolo_postprocess.cpp \
   -o /tmp/test_yolo_postprocess && /tmp/test_yolo_postprocess && rm -f /tmp/test_yolo_postprocess
+g++ -std=c++17 -O2 -Wall -Wextra -Werror -I entry/src/main/cpp \
+  entry/src/main/cpp/tests/test_ocr_postprocess.cpp \
+  entry/src/main/cpp/ocr_postprocess.cpp \
+  -o /tmp/test_ocr_postprocess && /tmp/test_ocr_postprocess && rm -f /tmp/test_ocr_postprocess
 
 python3 -m unittest discover -s scripts/tests -p "test_*.py" -v
 python3 scripts/verify_rknn_hap_hil.py --self-test

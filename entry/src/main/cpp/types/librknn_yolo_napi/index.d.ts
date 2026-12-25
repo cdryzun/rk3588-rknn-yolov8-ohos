@@ -33,3 +33,16 @@ export const runBenchmarkRgba: (
   confThreshold: number,
   nmsThreshold: number
 ) => Promise<string>;
+export const initOcrEngine: (detPath: string, recPath: string, dictPath: string) => Promise<number>;
+export const releaseOcrEngine: (handle: number) => void;
+export const detectOcrYuv420Sp: (
+  handle: number,
+  yuvBuffer: ArrayBuffer,
+  width: number,
+  height: number,
+  rotationDeg: number,
+  mirrorH: boolean,
+  rowStride: number,
+  isNv12: boolean,
+  minRecScore: number
+) => Promise<string>;

@@ -3,7 +3,8 @@ import { display } from "@kit.ArkUI";
 import { image } from "@kit.ImageKit";
 import { hilog } from "@kit.PerformanceAnalysisKit";
 import { CameraController, CameraStreamInfo } from "../camera/CameraController";
-import { AssetExtractor, BenchmarkImageData } from "../model/AssetExtractor";
+import { AssetExtractor, BenchmarkImageData, DEFAULT_MODEL_ID, ModelPresetId, getModelPreset } from "../model/AssetExtractor";
+import { TemporalSmoother } from "../model/TemporalSmoother";
 import { CocoLabels } from "../model/CocoLabels";
 import {
   computeDefaultCameraRotation,
@@ -22,6 +23,7 @@ import {
   formatModelHudLine,
   nextConfThreshold,
   nextCoreMode,
+  nextModelPreset,
   nextRotationOverride,
   parseBenchmarkSummaryJson,
   parseModelSummaryJson
@@ -30,6 +32,8 @@ import {
   Detection,
   InferenceFrameResult,
   NpuCoreMode,
+  OcrFrameResult,
+  OcrTextItem,
   PreprocessBackend,
   RknnNativeBridge,
   backendLabel,
@@ -45,7 +49,12 @@ const LOG_TAG = "RknnYoloDemo";
 struct Index {
   @State phase: PhaseKind = "initializing";
   @State coreMode: NpuCoreMode = NpuCoreMode.CORE_0_1_2;
-  @State confThreshold: number = 0.25;
+  @State confThreshold: number = 0.30;
+  @State modelId: ModelPresetId = DEFAULT_MODEL_ID;
+  @State temporalSmooth: boolean = true;
+  @State ocrEnabled: boolean = true;
+  @State ocrCount: number = 0;
+  @State ocrMs: number = 0;
   @State rotationOverrideDeg: number = -1;
   @State mirrorHorizontal: boolean = false;
   @State effectiveRotationDeg: number = 0;
@@ -56,7 +65,7 @@ struct Index {
   @State postprocessMs: number = 0;
   @State backend: PreprocessBackend = PreprocessBackend.UNKNOWN;
   @State detectionCount: number = 0;
-  @State modelSummaryText: string = "640x640 INT8";
+  @State modelSummaryText: string = "YOLO11s FP16 (640x640)";
   @State bannerText: string = "";
   @State errorMessage: string = "";
   @State cameraLabel: string = "Camera";
@@ -75,10 +84,17 @@ struct Index {
   private launchOptions: LaunchOptions = defaultLaunchOptions();
 
   private nativeHandle: number = 0;
+  private ocrHandle: number = 0;
+  private ocrItems: OcrTextItem[] = [];
+  private ocrBusy: boolean = false;
+  private lastOcrMs: number = 0;
+  private ocrEmptyStreak: number = 0;
   private cachedBenchmark: BenchmarkImageData | undefined = undefined;
   private previewSurfaceId: string = "";
   private activeCameraInfo: CameraStreamInfo | undefined = undefined;
   private detections: Detection[] = [];
+  private smoother: TemporalSmoother = new TemporalSmoother();
+  private switchingModel: boolean = false;
   private contentWidth: number = 0;
   private contentHeight: number = 0;
   private canvasWidth: number = 0;
@@ -96,6 +112,8 @@ struct Index {
     this.launchOptions = stored ? stored : defaultLaunchOptions();
     this.coreMode = this.launchOptions.coreMode;
     this.confThreshold = this.launchOptions.confThreshold;
+    this.modelId = this.launchOptions.modelId;
+    this.ocrEnabled = this.launchOptions.ocrEnabled;
 
     this.cameraController = new CameraController(
       this.abilityCtx,
@@ -140,6 +158,11 @@ struct Index {
       this.nativeHandle = 0;
       RknnNativeBridge.releaseEngine(h);
     }
+    if (this.ocrHandle > 0) {
+      const oh = this.ocrHandle;
+      this.ocrHandle = 0;
+      RknnNativeBridge.releaseOcrEngine(oh);
+    }
     if (this.cachedBenchmark) {
       try {
         this.cachedBenchmark.pixelMap.release();
@@ -158,6 +181,12 @@ struct Index {
     }
     this.launchOptions = stored;
     this.confThreshold = stored.confThreshold;
+    this.ocrEnabled = stored.ocrEnabled;
+    if (!this.ocrEnabled) { this.ocrItems = []; this.ocrCount = 0; }
+    if (stored.modelId !== this.modelId) {
+      this.switchModel(stored.modelId, stored.mode, stored.autoExit);
+      return;
+    }
     if (stored.coreMode !== this.coreMode) {
       if (RknnNativeBridge.setCoreMode(this.nativeHandle, stored.coreMode)) {
         this.coreMode = stored.coreMode;
@@ -189,7 +218,7 @@ struct Index {
     }
     try {
       this.labels = await CocoLabels.loadFromRawfile(this.abilityCtx);
-      const modelPath = await AssetExtractor.extractModelToSandbox(this.abilityCtx);
+      const modelPath = await AssetExtractor.extractModelToSandbox(this.abilityCtx, this.modelId);
       const handle = await RknnNativeBridge.initEngine(modelPath, this.coreMode);
       if (this.destroyed) {
         if (handle > 0) {
@@ -209,8 +238,20 @@ struct Index {
       this.nativeHandle = handle;
       const modelInfoRaw = RknnNativeBridge.getModelInfo(handle);
       const summary: ModelSummary = parseModelSummaryJson(modelInfoRaw);
-      this.modelSummaryText = formatModelHudLine(summary);
+      this.modelSummaryText = formatModelHudLine(summary, this.modelId);
       hilog.info(LOG_DOMAIN, LOG_TAG, "RKNN_ENGINE_READY %{public}s", modelInfoRaw);
+      try {
+        const ocrAssets = await AssetExtractor.extractOcrAssetsToSandbox(this.abilityCtx);
+        const oh = await RknnNativeBridge.initOcrEngine(ocrAssets.detPath, ocrAssets.recPath, ocrAssets.dictPath);
+        if (!this.destroyed && oh > 0) {
+          this.ocrHandle = oh;
+          hilog.info(LOG_DOMAIN, LOG_TAG, "RKNN_OCR_READY handle=%{public}d", oh);
+        } else if (oh > 0) {
+          RknnNativeBridge.releaseOcrEngine(oh);
+        }
+      } catch (ocrErr) {
+        hilog.warn(LOG_DOMAIN, LOG_TAG, "RKNN_OCR_UNAVAILABLE %{public}s", String(ocrErr));
+      }
 
       if (this.launchOptions.mode === "benchmark") {
         await this.switchToBenchmark(this.launchOptions.autoExit);
@@ -240,8 +281,88 @@ struct Index {
     }
   }
 
+  private async waitForInferenceIdle(timeoutMs: number = 1500): Promise<void> {
+    const start = Date.now();
+    while (this.inferenceBusy && Date.now() - start < timeoutMs) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 15));
+    }
+  }
+
+  private async switchModel(
+    nextId: ModelPresetId,
+    targetMode?: "camera" | "benchmark",
+    autoExitAfter: boolean = false
+  ): Promise<void> {
+    if (!this.abilityCtx || this.switchingModel) {
+      return;
+    }
+    const prevPhase = this.phase;
+    const desired = targetMode ? targetMode : (prevPhase === "benchmark_done" ? "benchmark" : "camera");
+    const keepLiveCamera = prevPhase === "camera" && desired === "camera" &&
+      this.cameraController !== undefined && this.cameraController.isRunning();
+    this.switchingModel = true;
+    this.smoother.reset();
+    this.detections = [];
+    this.detectionCount = 0;
+    this.errorMessage = "";
+    if (!keepLiveCamera) {
+      this.phase = "initializing";
+      this.previewSurfaceId = "";
+    }
+    this.redrawOverlay();
+    try {
+      await this.waitForInferenceIdle();
+      if (!keepLiveCamera && this.cameraController && this.cameraController.isRunning()) {
+        await this.cameraController.close();
+      }
+      if (this.nativeHandle > 0) {
+        const oldHandle = this.nativeHandle;
+        this.nativeHandle = 0;
+        RknnNativeBridge.releaseEngine(oldHandle);
+      }
+      this.modelId = nextId;
+      const modelPath = await AssetExtractor.extractModelToSandbox(this.abilityCtx, nextId);
+      const handle = await RknnNativeBridge.initEngine(modelPath, this.coreMode);
+      if (this.destroyed) {
+        if (handle > 0) {
+          RknnNativeBridge.releaseEngine(handle);
+        }
+        return;
+      }
+      if (handle <= 0) {
+        const err = RknnNativeBridge.getLastError(0);
+        this.phase = "error";
+        this.errorMessage = err.length > 0 ? err : `Failed to load ${nextId}`;
+        this.redrawOverlay();
+        return;
+      }
+      this.nativeHandle = handle;
+      const modelInfoRaw = RknnNativeBridge.getModelInfo(handle);
+      const summary: ModelSummary = parseModelSummaryJson(modelInfoRaw);
+      this.modelSummaryText = formatModelHudLine(summary, this.modelId);
+      hilog.info(LOG_DOMAIN, LOG_TAG, "RKNN_MODEL_SWITCHED %{public}s %{public}s", this.modelId, modelInfoRaw);
+      if (keepLiveCamera) {
+        this.fps = 0;
+        this.fpsWindowStartMs = Date.now();
+        this.fpsWindowFrames = 0;
+        this.redrawOverlay();
+      } else if (desired === "benchmark") {
+        await this.switchToBenchmark(autoExitAfter);
+      } else {
+        await this.switchToCamera();
+      }
+    } catch (err) {
+      this.phase = "error";
+      this.errorMessage = `Model switch failed: ${String(err)}`;
+      this.redrawOverlay();
+    } finally {
+      this.switchingModel = false;
+    }
+  }
+
   private async switchToCamera(): Promise<void> {
     this.phase = "camera";
+    this.smoother.reset();
     this.detections = [];
     this.bannerText = "";
     this.errorMessage = "";
@@ -269,8 +390,12 @@ struct Index {
     if (this.cameraController) {
       await this.cameraController.close();
     }
+    this.previewSurfaceId = "";
     this.phase = "benchmark_running";
+    this.smoother.reset();
     this.detections = [];
+    this.ocrItems = [];
+    this.ocrCount = 0;
     this.bannerText = "";
     this.errorMessage = "";
     this.redrawOverlay();
@@ -340,7 +465,7 @@ struct Index {
     rowStride: number,
     isNv12: boolean
   ): void {
-    if (this.destroyed || this.phase !== "camera" || this.nativeHandle <= 0 || this.inferenceBusy) {
+    if (this.destroyed || this.phase !== "camera" || this.nativeHandle <= 0 || this.inferenceBusy || this.switchingModel) {
       return;
     }
     this.inferenceBusy = true;
@@ -356,6 +481,33 @@ struct Index {
           : 0);
     const mirror = this.mirrorHorizontal;
     const conf = this.confThreshold;
+    const nowOcr = Date.now();
+    if (this.ocrEnabled && this.ocrHandle > 0 && !this.ocrBusy && (nowOcr - this.lastOcrMs >= 350)) {
+      this.ocrBusy = true;
+      this.lastOcrMs = nowOcr;
+      const ocrYuv = yuv.slice(0);
+      RknnNativeBridge.detectOcrYuv420Sp(
+        this.ocrHandle, ocrYuv, width, height, rot, mirror, rowStride, isNv12, 0.42
+      ).then((ores: OcrFrameResult) => {
+        if (!this.destroyed && this.phase === "camera" && this.ocrEnabled && ores.ok) {
+          this.ocrMs = ores.totalMs;
+          if (ores.items.length > 0) {
+            this.ocrItems = ores.items;
+            this.ocrCount = ores.items.length;
+            this.ocrEmptyStreak = 0;
+          } else {
+            this.ocrEmptyStreak += 1;
+            if (this.ocrEmptyStreak >= 3) {
+              this.ocrItems = [];
+              this.ocrCount = 0;
+            }
+          }
+          this.redrawOverlay();
+        }
+      }).catch(() => {}).finally(() => {
+        this.ocrBusy = false;
+      });
+    }
 
     RknnNativeBridge.detectYuv420Sp(
       this.nativeHandle,
@@ -393,13 +545,14 @@ struct Index {
         this.inferMs = res.inferMs;
         this.postprocessMs = res.postprocessMs;
         this.backend = res.backend;
-        this.detectionCount = res.detections.length;
-        this.detections = res.detections;
+        const finalDets = this.temporalSmooth ? this.smoother.update(res.detections) : res.detections;
+        this.detectionCount = finalDets.length;
+        this.detections = finalDets;
         this.redrawOverlay();
 
         if (now - this.lastLiveLogMs >= 1000) {
           this.lastLiveLogMs = now;
-          const stats = `{"fps":${this.fps.toFixed(2)},"coreMode":"${coreModeCliName(this.coreMode)}","backend":"${backendLabel(this.backend)}","inferMs":${this.inferMs.toFixed(2)},"preprocessMs":${this.preprocessMs.toFixed(2)},"postprocessMs":${this.postprocessMs.toFixed(2)},"detectionsCount":${this.detectionCount},"rotationDeg":${rot}}`;
+          const stats = `{"fps":${this.fps.toFixed(2)},"model":"${this.modelId}","stabilizer":${this.temporalSmooth},"coreMode":"${coreModeCliName(this.coreMode)}","backend":"${backendLabel(this.backend)}","inferMs":${this.inferMs.toFixed(2)},"preprocessMs":${this.preprocessMs.toFixed(2)},"postprocessMs":${this.postprocessMs.toFixed(2)},"detectionsCount":${this.detectionCount},"ocrCount":${this.ocrCount},"ocrMs":${this.ocrMs.toFixed(1)},"ocrTexts":${JSON.stringify(this.ocrItems.map((it: OcrTextItem) => it.text))},"rotationDeg":${rot}}`;
           hilog.info(LOG_DOMAIN, LOG_TAG, "RKNN_LIVE_STATS %{public}s", stats);
         }
       }
@@ -437,7 +590,7 @@ struct Index {
     const ctx = this.canvasCtx;
     ctx.clearRect(0, 0, w, h);
 
-    if (this.detections.length > 0 && this.contentWidth > 0 && this.contentHeight > 0) {
+    if ((this.detections.length > 0 || (this.phase === "camera" && this.ocrItems.length > 0)) && this.contentWidth > 0 && this.contentHeight > 0) {
       const vp = computeViewportRect(w, h, this.contentWidth, this.contentHeight);
       if (!vp.isEmpty) {
         for (let i = 0; i < this.detections.length; i++) {
@@ -463,6 +616,36 @@ struct Index {
           ctx.fillRect(pillX, pillY, pillW, pillH);
           ctx.fillStyle = "#0F172A";
           ctx.fillText(caption, pillX + 6, pillY + 16);
+        }
+        if (this.phase === "camera" && this.ocrEnabled && this.ocrItems.length > 0) {
+          for (let j = 0; j < this.ocrItems.length; j++) {
+            const oit = this.ocrItems[j];
+            const obox = mapNormalizedBoxToView({
+              classId: -1,
+              score: oit.score,
+              left: oit.left,
+              top: oit.top,
+              right: oit.right,
+              bottom: oit.bottom
+            }, vp);
+            if (obox.right - obox.left < 4 || obox.bottom - obox.top < 4) {
+              continue;
+            }
+            ctx.strokeStyle = "#22D3EE";
+            ctx.lineWidth = 2.5;
+            ctx.strokeRect(obox.left, obox.top, obox.right - obox.left, obox.bottom - obox.top);
+            const ocap = `OCR: ${oit.text} ${oit.score.toFixed(2)}`;
+            ctx.font = "bold 14vp sans-serif";
+            const otw = ctx.measureText(ocap).width;
+            const opillW = otw + 12;
+            const opillH = 22;
+            const opillX = Math.max(0, Math.min(w - opillW, obox.left));
+            const opillY = obox.top >= opillH ? obox.top - opillH : Math.min(h - opillH, obox.bottom);
+            ctx.fillStyle = "#0E7490";
+            ctx.fillRect(opillX, opillY, opillW, opillH);
+            ctx.fillStyle = "#ECFEFF";
+            ctx.fillText(ocap, opillX + 6, opillY + 16);
+          }
         }
       }
     }
@@ -492,11 +675,14 @@ struct Index {
               this.previewSurfaceId = this.xComponentController.getXComponentSurfaceId();
               if (this.phase === "camera" && this.cameraController && !this.cameraController.isRunning()) {
                 this.ensureCameraPermission().then((ok: boolean) => {
-                  if (ok && this.cameraController) {
+                  if (ok && this.cameraController && this.previewSurfaceId.length > 0) {
                     this.cameraController.open(this.previewSurfaceId);
                   }
                 });
               }
+            })
+            .onDestroy(() => {
+              this.previewSurfaceId = "";
             })
         }
         .width("100%")
@@ -550,7 +736,7 @@ struct Index {
           .fontSize(12)
           .fontColor("#CBD5E1")
         if (this.phase === "camera") {
-          Text(`Rot: ${this.rotationOverrideDeg >= 0 ? this.rotationOverrideDeg + "°" : "Auto(" + this.effectiveRotationDeg + "°)"}  |  Mirror: ${this.mirrorHorizontal ? "ON" : "OFF"}`)
+          Text(`Rot: ${this.rotationOverrideDeg >= 0 ? this.rotationOverrideDeg + "°" : "Auto(" + this.effectiveRotationDeg + "°)"}  |  OCR: ${this.ocrEnabled ? (this.ocrHandle > 0 ? this.ocrCount + " (" + this.ocrMs.toFixed(0) + "ms)" : "LOADING") : "OFF"}`)
             .fontSize(12)
             .fontColor("#CBD5E1")
         }
@@ -631,6 +817,7 @@ struct Index {
           .backgroundColor("#1E293B")
           .onClick(() => {
             this.rotationOverrideDeg = nextRotationOverride(this.rotationOverrideDeg);
+            this.smoother.reset();
             const nextRot = this.rotationOverrideDeg >= 0
               ? this.rotationOverrideDeg
               : (this.activeCameraInfo
@@ -659,11 +846,37 @@ struct Index {
             this.redrawOverlay();
           })
 
+        Button(`Model ${getModelPreset(this.modelId).shortLabel}`)
+          .fontSize(13)
+          .backgroundColor("#1D4ED8")
+          .onClick(() => {
+            if (this.phase === "initializing" || this.phase === "benchmark_running" || this.switchingModel) return;
+            this.switchModel(nextModelPreset(this.modelId));
+          })
+        Button(`Stab ${this.temporalSmooth ? "ON" : "OFF"}`)
+          .fontSize(13)
+          .backgroundColor(this.temporalSmooth ? "#0F766E" : "#1E293B")
+          .onClick(() => {
+            this.temporalSmooth = !this.temporalSmooth;
+            this.smoother.reset();
+          })
+        Button(`OCR ${this.ocrEnabled ? "ON" : "OFF"}`)
+          .fontSize(13)
+          .backgroundColor(this.ocrEnabled ? "#0E7490" : "#1E293B")
+          .onClick(() => {
+            this.ocrEnabled = !this.ocrEnabled;
+            if (!this.ocrEnabled) {
+              this.ocrItems = [];
+              this.ocrCount = 0;
+              this.redrawOverlay();
+            }
+          })
         Button(`Mir ${this.mirrorHorizontal ? "ON" : "OFF"}`)
           .fontSize(13)
           .backgroundColor("#1E293B")
           .onClick(() => {
             this.mirrorHorizontal = !this.mirrorHorizontal;
+            this.smoother.reset();
           })
       }
       .padding({ left: 12, right: 12, top: 8, bottom: 8 })

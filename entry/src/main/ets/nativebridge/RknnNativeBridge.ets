@@ -157,6 +157,24 @@ export function parseWireResult(wire: Float32Array): InferenceFrameResult {
   };
 }
 
+export interface OcrTextItem {
+  text: string;
+  score: number;
+  detScore: number;
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+export interface OcrFrameResult {
+  ok: boolean;
+  detMs: number;
+  recMs: number;
+  totalMs: number;
+  items: OcrTextItem[];
+}
+
 export class RknnNativeBridge {
   static async initEngine(modelPath: string, coreMode: NpuCoreMode): Promise<number> {
     return await rknnNapi.initEngine(modelPath, coreMode);
@@ -244,5 +262,60 @@ export class RknnNativeBridge {
       confThreshold,
       nmsThreshold
     );
+  }
+
+  static async initOcrEngine(detPath: string, recPath: string, dictPath: string): Promise<number> {
+    return await rknnNapi.initOcrEngine(detPath, recPath, dictPath);
+  }
+
+  static releaseOcrEngine(handle: number): void {
+    rknnNapi.releaseOcrEngine(handle);
+  }
+
+  static async detectOcrYuv420Sp(
+    handle: number,
+    yuvBuffer: ArrayBuffer,
+    width: number,
+    height: number,
+    rotationDeg: number,
+    mirrorH: boolean,
+    rowStride: number,
+    isNv12: boolean,
+    minRecScore: number = 0.50
+  ): Promise<OcrFrameResult> {
+    const raw = await rknnNapi.detectOcrYuv420Sp(
+      handle, yuvBuffer, width, height, rotationDeg, mirrorH, rowStride, isNv12, minRecScore
+    );
+    try {
+      const obj = JSON.parse(raw) as Record<string, Object>;
+      const items: OcrTextItem[] = [];
+      const arr = obj["items"];
+      if (Array.isArray(arr)) {
+        for (let i = 0; i < arr.length; i++) {
+          const it = arr[i] as Record<string, Object>;
+          const txt = typeof it["text"] === "string" ? (it["text"] as string) : "";
+          if (txt.length > 0) {
+            items.push({
+              text: txt,
+              score: typeof it["score"] === "number" ? (it["score"] as number) : 0,
+              detScore: typeof it["detScore"] === "number" ? (it["detScore"] as number) : 0,
+              left: typeof it["left"] === "number" ? (it["left"] as number) : 0,
+              top: typeof it["top"] === "number" ? (it["top"] as number) : 0,
+              right: typeof it["right"] === "number" ? (it["right"] as number) : 0,
+              bottom: typeof it["bottom"] === "number" ? (it["bottom"] as number) : 0
+            });
+          }
+        }
+      }
+      return {
+        ok: obj["ok"] === true,
+        detMs: typeof obj["detMs"] === "number" ? (obj["detMs"] as number) : 0,
+        recMs: typeof obj["recMs"] === "number" ? (obj["recMs"] as number) : 0,
+        totalMs: typeof obj["totalMs"] === "number" ? (obj["totalMs"] as number) : 0,
+        items: items
+      };
+    } catch (_err) {
+      return { ok: false, detMs: 0, recMs: 0, totalMs: 0, items: [] };
+    }
   }
 }
