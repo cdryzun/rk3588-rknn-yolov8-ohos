@@ -1,0 +1,20 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "RK3588 RKNN YOLOv8 real-time detection module"
+    },
+    {
+      "name": "entry_ability_desc",
+      "value": "RKNN YOLOv8 real-time detection and NPU benchmark"
+    },
+    {
+      "name": "entry_ability_label",
+      "value": "RKNN YOLOv8"
+    },
+    {
+      "name": "camera_reason",
+      "value": "Capture live camera frames for on-device RKNN YOLOv8 inference"
+    }
+  ]
+}

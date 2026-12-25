@@ -1,183 +1,175 @@
-# RK3588 Android 14 RKNN YOLOv8 Real-Time Demo
+# RK3588 OpenHarmony RKNN YOLOv8n 实时目标检测应用
 
-[![CI](https://github.com/cdryzun/rk3588-rknn-yolov8-android/actions/workflows/ci.yml/badge.svg)](https://github.com/cdryzun/rk3588-rknn-yolov8-android/actions/workflows/ci.yml)
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+面向 Orange Pi 5 Plus（RK3588）OpenHarmony 标准系统的端侧 YOLOv8n INT8 目标检测验证应用（包名 `com.opi5p.rknnyolo`，入口 `EntryAbility`），基于 [rk3588-rknn-yolov8-android](https://github.com/cdryzun/rk3588-rknn-yolov8-android) 的 C++17 推理与后处理核心移植。
 
-面向 RK3588 Android 14 设备的 YOLOv8n INT8 实时目标检测与多核 NPU 基准测试 APK。应用使用 Camera2 双路流、Rockchip RGA 硬件预处理和 `librknnrt.so`（v2.3.2），在 Orange Pi 5 Plus（Android 14 / Linux 6.1.99 / RKNPU v0.9.8 / 5.5 寸 1920x1080 MIPI 屏 + OV13855 摄像头）上完成真机验证。
+当前已在 **OpenHarmony 6.1 LTS（API 23，Linux 6.6.101，RKNPU v0.9.8）** 真机完成静态基准与 OV13855 实时摄像头推理验收，并针对 **OpenHarmony 7.0+** 升级做了动态库与公开 Kit API 解耦。
 
-在 `640x640` INT8 模型下，三核权重共享池（`POOL_3_CORES`）在真机上测得 **106.86 FPS**（`Core0 30% / Core1 29% / Core2 33%`），单核与三核单上下文模式达到 **30+ FPS**，RGA 硬件预处理耗时 **1.2~3.6 ms**，后处理耗时 **0.8~2.4 ms**。
-
-![RK3588 3-Core Pool Benchmark on bus.jpg](docs/images/benchmark_bus_3pool.png)
+![Orange Pi 5 Plus OpenHarmony 6.1 LTS 3-Core Pool Benchmark](docs/images/benchmark_bus_3pool_ohos.jpg)
 
 ## 目录
 
-- [0. 数据流与设计取舍](#0-数据流与设计取舍)
-- [1. 真机实测数据](#1-真机实测数据)
-- [2. 获取源码与编译](#2-获取源码与编译)
-- [3. 上板验证与自动化脚本](#3-上板验证与自动化脚本)
-- [4. Intent 启动参数与 Logcat 协议](#4-intent-启动参数与-logcat-协议)
-- [5. 已知边界与第三方许可](#5-已知边界与第三方许可)
+- [0. 架构与 OpenHarmony 6.1 / 7.0+ 演进设计](#0-架构与-openharmony-61--70-演进设计)
+- [1. 真机实测数据（Orange Pi 5 Plus / OpenHarmony 6.1.0.35）](#1-真机实测数据orange-pi-5-plus--openharmony-61035)
+- [2. 拉取资产、编译与签名](#2-拉取资产编译与签名)
+- [3. 安装、命令行控制与 HIL 自动化验收](#3-安装命令行控制与-hil-自动化验收)
+- [4. 已知边界与排障说明](#4-已知边界与排障说明)
 
 ---
 
-## 0. 数据流与设计取舍
+## 0. 架构与 OpenHarmony 6.1 / 7.0+ 演进设计
+
+### 0.1 数据流
 
 ```mermaid
 flowchart LR
-    CAM["Camera2 (YUV_420_888)"] --> PREV["SurfaceView 硬件预览"]
-    CAM --> IR["ImageReader 忙时丢帧 (双缓冲 NV21)"]
-    IR --> JNI["JNI 边界 (RknnNativeBridge)"]
-    BENCH["内置 bus.jpg 静态样图"] --> JNI
-    JNI --> RGA["librga im2d 硬件转 RGB + Letterbox 640x640 (失败回退 CPU)"]
-    RGA --> NPU["librknnrt.so (AUTO / CORE_0 / 0_1 / 0_1_2 / POOL_3_CORES)"]
-    NPU --> POST["C++17 YOLOv8 后处理 (兼容 9/6/1 张量输出)"]
-    POST --> OVL["OverlayView Canvas 绘制检测框与 HUD"]
+    HIL["verify_rknn_hap_hil.py (HDC / SSH)"] -->|aa start Want| UI["Index.ets (ArkUI + Canvas Overlay)"]
+    CAM["CameraKit (OV13855) + ImageReceiver"] -->|YUV420SP / NV21| NAPI["librknn_yolo_napi.so (Async NAPI)"]
+    UI -->|RGBA bus.jpg| NAPI
+    NAPI --> PRE["RgaPreprocessor (dlopen librga / CPU_FALLBACK)"]
+    PRE --> NPU["RknnEngine (dlopen librknnrt -> RK3588 3-Core NPU)"]
+    NPU --> POST["YOLOv8n INT8 Postprocess + NMS"]
+    POST -->|Float32Array / JSON| UI
+    UI -->|RknnYoloDemo Tag| LOG["hilog 结构化标记"]
+    HIL -->|0.3s 采样| SYSFS["/sys/kernel/debug/rknpu/load"]
 ```
 
-工程直接结合以下上游接口与实践，不沿用旧版 Camera1 示例：
+### 0.2 面向 OpenHarmony 6.1 LTS 与 7.0+ 的兼容策略
 
-- **RKNN 运行时**：拉取 [airockchip/rknn-toolkit2](https://github.com/airockchip/rknn-toolkit2) `v2.3.2` 的 `arm64-v8a` `librknnrt.so` 与头文件，适配 RK3588 RKNPU `v0.9.8` 驱动。
-- **RGA 硬件预处理**：拉取 [airockchip/rknn_model_zoo](https://github.com/airockchip/rknn_model_zoo) 的 `librga.so` 与 `im2d` 头文件；虚拟地址调用外加互斥锁，单步转换不支持旋转叠加镜像时自动切多步 RGA，异常时回退 CPU 双线性缩放。
-- **多核 NPU 调度**：应用内可直接切换 `CORE_0`、`CORE_0_1`、`CORE_0_1_2` 单上下文模式，以及基于 `rknn_dup_context` 的 `POOL_3_CORES` 三线程权重共享池模式。
-- **三布局后处理**：[yolo_postprocess.cpp](app/src/main/cpp/yolo_postprocess.cpp) 不依赖 Android/JNI 头文件，自动识别 9 张量 DFL、6 张量 DFL 及单张量 `[1, 84, 8400]` 输出，可在桌面端用 `g++`/`clang++` 直接跑单测。
+1. **运行时 `dlopen` 解耦 `librknnrt` 版本 SONAME**：OpenHarmony 6.1 LTS 板端 `/vendor/lib64/librknnrt.so` 指向 `librknnrt_v1.6.0_ohos_arm64.so`（硬链接会把带版本号的 `SONAME` 写入 `DT_NEEDED`）。本仓库通过 `rknn_loader.cpp` 在运行时按顺序探测 `librknnrt.so`、`/vendor/lib64/librknnrt.so`、`/vendor/lib64/librknnrt.so.1`、`librknnrt_v1.6.0_ohos_arm64.so`，生成的 `librknn_yolo_napi.so` 仅依赖 `libace_napi.z.so`、`libhilog_ndk.z.so`、`libc++_shared.so` 与 `libc.so`，升级到 OpenHarmony 7.0（配套 `librknnrt v2.x`）或随 HAP 自带新库时无需修改源码。
+2. **运行时 `dlopen` 探测 RGA 并自动回退**：`rga_loader.cpp` 按顺序探测 `librga.so`、`librga.z.so` 与 `/vendor/lib64/passthrough/indirect/librga.z.so`；当沙箱无 `/dev/rga` 权限或平台未部署 RGA 时，自动切换为 `CPU_FALLBACK` 预处理并在 HUD 中明确标注。
+3. **仅使用公开 Stage Model Kit API**：ArkTS 层仅调用 `@kit.ArkUI`、`@kit.AbilityKit`、`@kit.CameraKit`、`@kit.ImageKit`、`@kit.CoreFileKit`、`@kit.PerformanceAnalysisKit`。升级 OpenHarmony 7.0 时只需在 `build-profile.json5` 与 `scripts/build_and_sign.sh --sdk-api` 中切换目标 API 版本。
 
 ---
 
-## 1. 真机实测数据
+## 1. 真机实测数据（Orange Pi 5 Plus / OpenHarmony 6.1.0.35）
 
-测试硬件为 Orange Pi 5 Plus（RK3588，Android 14 / SDK 34，Linux `6.1.99`，RKNPU `v0.9.8`，NPU 频率 `1000 MHz`，OV13855 MIPI 摄像头），执行 `warmup=5`、`runs=60`、`conf=0.25`：
+测试环境：
 
-| 阶段 / 模式 | 状态 | 平均推理 (ms) | 单帧总耗时 (ms) | 吞吐 / 帧率 (FPS) | 目标数 | 预处理后端 | NPU 峰值负载 (Core0/1/2) |
-| :--- | :--- | ---: | ---: | ---: | ---: | :--- | :--- |
-| `benchmark:CORE_0` | PASS | 27.49 | 32.72 | 30.55 | 5 | RGA | 63% / 0% / 0% |
-| `benchmark:CORE_0_1_2` | PASS | 27.30 | 32.99 | 30.30 | 5 | RGA | 54% / 5% / 5% |
-| `benchmark:POOL_3_CORES` | PASS | 25.16 | 28.75 | 106.86 | 5 | RGA | 30% / 29% / 33% |
-| `camera:CORE_0_1_2` | PASS | 25.08 | 31.62 | 16.39 | 1 | RGA | 25% / 1% / 2% |
+- 硬件：Orange Pi 5 Plus（RK3588，3 核 NPU 1.0 GHz）、5.5 寸 WKS55FHD001 MIPI 横屏（`1920x1080@60Hz`）、OV13855 MIPI 摄像头
+- 系统：`OpenHarmony-6.1.0.35`（API 23）、`Linux 6.6.101`、`RKNPU driver v0.9.8`、板端 `/vendor/lib64/librknnrt.so`（`1.6.0`）
+- 模型：`yolov8n_rk3588_i8.rknn`（640x640 INT8，COCO-80，`conf=0.25`）
 
-实时摄像头单帧原生耗时约 29~31 ms，叠加 Java 层 `YuvConverter` 复制后略超 30 FPS 传感器的 33.3 ms 帧间隔，忙时丢帧机制会将实景推理帧率稳定在 15~16.4 FPS，而预览画面仍走 `SurfaceView` 硬件通路保持流畅。
+| 场景 / 核心模式 | 预处理后端 | 吞吐 / 帧率 | 平均单次推理 (`avgInferMs`) | 平均后处理 (`avgPostprocessMs`) | 检测结果 / 3 核 NPU 负载观测 |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| `bus.jpg` 基准 (`CORE_0`, 30 runs) | `CPU_FALLBACK` | **23.29 FPS** | 21.50 ms | 1.67 ms | 5 目标（1 bus + 4 person） |
+| `bus.jpg` 基准 (`CORE_0_1_2`, 30 runs) | `CPU_FALLBACK` | **24.73 FPS** | 21.05 ms | 1.43 ms | 5 目标（1 bus + 4 person） |
+| `bus.jpg` 基准 (`POOL_3_CORES`, 30~60 runs) | `CPU_FALLBACK` | **111.97 ~ 114.99 FPS** | 23.1 ~ 24.1 ms | 1.8 ~ 2.3 ms | 5 目标；NPU 负载峰值 `Core0: 40%, Core1: 41%, Core2: 39%` |
+| OV13855 实时预览 (`CORE_0_1_2`, `1280x960` 预览 + `640x480` 推理) | `CPU_FALLBACK` | **8.3 ~ 10.5 FPS** | 21.6 ~ 23.6 ms | 1.6 ~ 2.4 ms | NPU 持续非零负载（`Core0: 15%, Core1: 1%, Core2: 1%`） |
+
+说明：上述数据为板端 `/dev/rga` 保持默认 `0660` 权限（`CPU_FALLBACK`）下的实测值；若系统镜像在 `ueventd` 中对应用开放 `/dev/rga`，预处理将自动切换至 `RGA` 硬件加速，实时摄像头端到端帧率可进一步提升。
 
 ---
 
-## 2. 获取源码与编译
+## 2. 拉取资产、编译与签名
 
-### 2.1 下载仓库
+### 2.1 前置工具链
 
-推荐使用 SSH 克隆（公开仓库使用 SSH 同样需要先在 GitHub 账号登记公钥）：
+- OpenHarmony SDK（Linux API 23，或后续 OpenHarmony 7.0+ SDK）
+- OpenHarmony Command Line Tools（`hvigorw`、`ohpm`）与 Node.js 18+
+- JDK 11/17（运行 `hap-sign-tool.jar`）
 
-```bash
-git clone git@github.com:cdryzun/rk3588-rknn-yolov8-android.git
-cd rk3588-rknn-yolov8-android
-```
+### 2.2 拉取第三方头文件与模型资产
 
-匿名只读场景可使用 HTTPS：
-
-```bash
-git clone https://github.com/cdryzun/rk3588-rknn-yolov8-android.git
-cd rk3588-rknn-yolov8-android
-```
-
-### 2.2 拉取运行时库与量化模型
-
-仓库不提交约 13 MB 的第三方 `.so` 与 `.rknn` 二进制文件，运行以下脚本按固定版本与 SHA-256 摘要下载并校验：
+模型权重与第三方头文件不入库，首次编译前执行：
 
 ```bash
 ./scripts/fetch_third_party.sh
 ```
 
-脚本会校验并落盘：
-
-- `app/src/main/jniLibs/arm64-v8a/librknnrt.so`
-- `app/src/main/jniLibs/arm64-v8a/librga.so`
-- `app/src/main/cpp/third_party/{rknn,rga}/include/`
-- `app/src/main/assets/models/yolov8n_rk3588_i8.rknn`
-- `app/src/main/assets/test_images/bus.jpg` 与 `assets/labels/coco_80_labels_list.txt`
-
-### 2.3 本地编译与单元测试
-
-前置依赖：JDK 17、Android SDK 34、NDK `26.2.11394342`、CMake `3.22.1`。
+验证落盘：
 
 ```bash
-# 1. C++17 纯后处理主机单测（5 项用例）
-clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
-  -Iapp/src/main/cpp \
-  app/src/main/cpp/yolo_postprocess.cpp \
-  app/src/main/cpp/tests/test_yolo_postprocess.cpp \
-  -o /tmp/test_yolo_postprocess && /tmp/test_yolo_postprocess
-
-# 2. Android JVM 单元测试（30 项用例）与 Debug APK 编译
-./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon
-
-# 3. 验证脚本单元测试与离线干跑（17 项用例）
-python3 -m unittest discover -s scripts/tests -p 'test_verify_rknn_apk_hil.py' -v
-python3 scripts/verify_rknn_apk_hil.py --dry-run
+ls -lh entry/src/main/resources/rawfile/models/yolov8n_rk3588_i8.rknn \
+       entry/src/main/resources/rawfile/test_images/bus.jpg \
+       entry/src/main/cpp/third_party/rknn/include/rknn_api.h
 ```
 
-编译产物位于 `app/build/outputs/apk/debug/app-debug.apk`。
+### 2.3 一键编译并签名 HAP
+
+先获取目标开发板 UDID：
+
+```bash
+hdc shell bm get -u
+```
+
+再执行编译与调试签名：
+
+```bash
+export OHOS_BASE_SDK_HOME=/path/to/ohos-sdk/linux
+./scripts/build_and_sign.sh \
+  --udid <DEVICE_UDID> \
+  --sdk-api 23 \
+  --app-feature hos_system_app
+```
+
+产物路径：`entry/build/default/outputs/default/entry-default-signed.hap`。
 
 ---
 
-## 3. 上板验证与自动化脚本
+## 3. 安装、命令行控制与 HIL 自动化验收
 
-### 3.1 手动安装运行
+### 3.1 安装与命令行启动参数
 
 ```bash
-adb install -r -g app/build/outputs/apk/debug/app-debug.apk
-adb shell am start -n com.opi5p.rknnyolo/.MainActivity
+hdc install -r entry/build/default/outputs/default/entry-default-signed.hap
+
+# 启动 3 核并行池静态基准
+hdc shell "aa start -a EntryAbility -b com.opi5p.rknnyolo \
+  --ps mode benchmark --ps core_mode POOL_3_CORES --pi warmup 5 --pi runs 30 --ps conf 0.25"
+
+# 启动 OV13855 实时摄像头检测
+hdc shell "aa start -a EntryAbility -b com.opi5p.rknnyolo \
+  --ps mode camera --ps core_mode CORE_0_1_2 --ps conf 0.25"
 ```
 
-应用支持在板子本地替换自定义模型：将模型推到 `/data/local/tmp/custom_yolov8.rknn` 并重启应用即可优先加载。
+支持的 Want 参数：
 
-### 3.2 自动化多核验收
+| 参数名 | `aa start` 标志 | 默认值 | 说明 |
+| :--- | :---: | :--- | :--- |
+| `mode` | `--ps` | `camera` | `camera`（实时摄像头推理）或 `benchmark`（`bus.jpg` 压测） |
+| `core_mode` | `--ps` | `CORE_0_1_2` | `AUTO` / `CORE_0` / `CORE_0_1` / `CORE_0_1_2` / `POOL_3_CORES` |
+| `warmup` | `--pi` | `5` | 基准预热次数 |
+| `runs` | `--pi` | `30` | 基准计时次数 |
+| `conf` | `--ps` | `0.25` | 置信度阈值（`[0.05, 0.95]`） |
+| `auto_exit` | `--ps` | `false` | 基准结束后是否自动退出 |
 
-[scripts/verify_rknn_apk_hil.py](scripts/verify_rknn_apk_hil.py) 会自动安装 APK、依次执行 `CORE_0` / `CORE_0_1_2` / `POOL_3_CORES` 基准测试、后台采样 `/sys/kernel/debug/rknpu/load`、校验实景摄像头帧率与原生崩溃日志并截屏取证。
+结构化 `hilog` 标记（Tag：`RknnYoloDemo`，Domain：`0x3200`）：
 
-直连本机 ADB：
+- `RKNN_ENGINE_READY <json>`
+- `RKNN_BENCHMARK_RESULT <json>`
+- `RKNN_LIVE_STATS <json>`
+
+### 3.2 单元测试与 HIL 自动化脚本
+
+离线单测与干跑：
 
 ```bash
-python3 scripts/verify_rknn_apk_hil.py \
-  --apk app/build/outputs/apk/debug/app-debug.apk \
-  --adb-serial <device-serial> \
+g++ -std=c++17 -O2 -Wall -Wextra -I entry/src/main/cpp \
+  entry/src/main/cpp/tests/test_yolo_postprocess.cpp \
+  entry/src/main/cpp/yolo_postprocess.cpp \
+  -o /tmp/test_yolo_postprocess && /tmp/test_yolo_postprocess && rm -f /tmp/test_yolo_postprocess
+
+python3 -m unittest discover -s scripts/tests -p "test_*.py" -v
+python3 scripts/verify_rknn_hap_hil.py --self-test
+python3 scripts/verify_rknn_hap_hil.py --dry-run --report-dir /tmp/rknn_ohos_dryrun && rm -rf /tmp/rknn_ohos_dryrun
+```
+
+真机一键 HIL 验收（经上位机 SSH 或本机直连 `hdc`）：
+
+```bash
+python3 scripts/verify_rknn_hap_hil.py \
+  --ssh-host <hil-host> \
+  --hap entry/build/default/outputs/default/entry-default-signed.hap \
   --modes CORE_0,CORE_0_1_2,POOL_3_CORES \
-  --warmup 5 \
-  --runs 60 \
-  --live-camera-sec 10 \
-  --report-dir reports
-```
-
-通过远端宿主机（如树莓派测试机）SSH 透传 ADB：
-
-```bash
-python3 scripts/verify_rknn_apk_hil.py \
-  --apk app/build/outputs/apk/debug/app-debug.apk \
-  --ssh-host <adb-host> \
-  --adb-serial <device-serial> \
+  --warmup 5 --runs 30 --conf 0.25 --live-camera-sec 6 \
   --report-dir reports
 ```
 
 ---
 
-## 4. Intent 启动参数与 Logcat 协议
+## 4. 已知边界与排障说明
 
-| Extra 键名 | 类型 | 默认值 | 说明 |
-| :--- | :--- | :--- | :--- |
-| `mode` | String | `camera` | `camera`（实时摄像头）或 `benchmark`（`bus.jpg` 压测，跳过相机权限） |
-| `core_mode` | String | `CORE_0_1_2` | `AUTO`、`CORE_0`、`CORE_0_1`、`CORE_0_1_2`、`POOL_3_CORES` |
-| `warmup` | Int | `5` | 预热推理轮数 |
-| `runs` | Int | `30` | 正式计时推理轮数 |
-| `conf` | Float | `0.25` | 置信度阈值（内部限制在 `[0.05, 0.95]`） |
-| `auto_exit` | Boolean | `false` | 基准测试完成后自动退出 Activity |
-
-Logcat 标记（Tag `RknnYoloDemo`）：
-
-- `RKNN_ENGINE_READY <json>`：模型尺寸、输出布局、SDK 与驱动版本号。
-- `RKNN_BENCHMARK_RESULT <json>`：各阶段平均耗时、`throughputFps`、`detectionsCount` 与 `topDetections`。
-- `RKNN_LIVE_STATS <json>`：实景模式下每秒输出一次 `fps`、`inferMs`、`preprocessMs`、`postprocessMs`、`totalMs`、`backend`、`coreMode`、`detectionsCount`。
-
----
-
-## 5. 已知边界与第三方许可
-
-1. **Android 14 SELinux 权限**：实测系统处于 `Permissive` 模式，`/dev/dri/renderD129` 与 `/dev/rga` 节点权限为 `0666`。若部署到 `Enforcing` 固件且未放行 `untrusted_app` 对 `/dev/rga` 的 `sepolicy`，预处理会自动回退 `CPU SW` 并在 HUD 中标出。
-2. **驱动版本匹配**：打包的 `librknnrt.so` 为 `v2.3.2`，需搭配 RK3588 内核 `RKNPU >= 0.9.6`（实测 `v0.9.8`）。
-3. **仅支持 `arm64-v8a`**：`app/build.gradle.kts` 仅构建 64 位 ARM 原生库。
-4. **许可证说明**：本仓库源码采用 [MITNC-1.0](LICENSE)（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`，源自 [the-shop/mitnc](https://github.com/the-shop/mitnc)，面向除 Anthropic, PBC 及其关联方以外的所有个人与组织授予 MIT 风格使用、修改与再分发权限，属于 source-available 协议而非 OSI 认证开源协议）；通过 `scripts/fetch_third_party.sh` 拉取的 Rockchip 运行时二进制（`librknnrt.so`、`librga.so`）与预量化 Ultralytics YOLOv8n 模型分别受各自上游仓库对应协议约束，不随本仓库源码直接分发。
+1. **Linux 6.6 主线 Binder 与 `hos_system_app` 签名说明**：在未合入异步 Binder `sender_pid` 补丁的 Linux 6.6 OpenHarmony 6.1 镜像上，`render_service` 的 `COMMIT_TRANSACTION` 对普通三方应用（`hos_normal_app`）校验 `callingPid == commandPid` 时会读到 `callingPid = 0`，导致窗口绘制命令被拦截而停留在启动页。在镜像修复该内核/RS 问题前，构建调试包请使用 `--app-feature hos_system_app`（脚本默认）；在已修复内核或 OpenHarmony 7.0+ 镜像上可直接切换回 `--app-feature hos_normal_app`。
+2. **`/dev/rga` 沙箱权限与 `CPU_FALLBACK`**：当前 OpenHarmony 6.1 镜像中 `/dev/rga` 权限为 `crw-rw---- system vendor_mpp_driver`，普通应用沙箱无法直接打开，应用会记录一次告警并自动回退至 `CPU_FALLBACK`。
+3. **首次运行摄像头权限弹窗**：首次在真机启动 `mode=camera` 时会弹出系统相机权限确认框，点击允许后即可持续实时推理。
+4. **上游开源致谢**：核心 C++17 引擎与后处理源自 [cdryzun/rk3588-rknn-yolov8-android](https://github.com/cdryzun/rk3588-rknn-yolov8-android)；模型权重与样例资产来自 `airockchip/rknn-toolkit2`、`airockchip/rknn_model_zoo` 与 `HanzoHuang/YOLOv8-RKNN2-Ultralytics`。

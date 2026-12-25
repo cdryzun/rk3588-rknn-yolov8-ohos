@@ -1,0 +1,650 @@
+import { abilityAccessCtrl, common, Permissions } from "@kit.AbilityKit";
+import { display } from "@kit.ArkUI";
+import { image } from "@kit.ImageKit";
+import { hilog } from "@kit.PerformanceAnalysisKit";
+import { CameraController, CameraStreamInfo } from "../camera/CameraController";
+import { AssetExtractor, BenchmarkImageData } from "../model/AssetExtractor";
+import { CocoLabels } from "../model/CocoLabels";
+import {
+  computeDefaultCameraRotation,
+  computeViewportRect,
+  effectiveContentSize,
+  mapNormalizedBoxToView
+} from "../model/CoordinateMapper";
+import {
+  BenchmarkSummary,
+  DEFAULT_NMS_THRESHOLD,
+  LaunchOptions,
+  ModelSummary,
+  PhaseKind,
+  defaultLaunchOptions,
+  formatBenchmarkBanner,
+  formatModelHudLine,
+  nextConfThreshold,
+  nextCoreMode,
+  nextRotationOverride,
+  parseBenchmarkSummaryJson,
+  parseModelSummaryJson
+} from "../model/DemoState";
+import {
+  Detection,
+  InferenceFrameResult,
+  NpuCoreMode,
+  PreprocessBackend,
+  RknnNativeBridge,
+  backendLabel,
+  coreModeCliName,
+  coreModeLabel
+} from "../nativebridge/RknnNativeBridge";
+
+const LOG_DOMAIN = 0x3200;
+const LOG_TAG = "RknnYoloDemo";
+
+@Entry
+@Component
+struct Index {
+  @State phase: PhaseKind = "initializing";
+  @State coreMode: NpuCoreMode = NpuCoreMode.CORE_0_1_2;
+  @State confThreshold: number = 0.25;
+  @State rotationOverrideDeg: number = -1;
+  @State mirrorHorizontal: boolean = false;
+  @State effectiveRotationDeg: number = 0;
+
+  @State fps: number = 0;
+  @State preprocessMs: number = 0;
+  @State inferMs: number = 0;
+  @State postprocessMs: number = 0;
+  @State backend: PreprocessBackend = PreprocessBackend.UNKNOWN;
+  @State detectionCount: number = 0;
+  @State modelSummaryText: string = "640x640 INT8";
+  @State bannerText: string = "";
+  @State errorMessage: string = "";
+  @State cameraLabel: string = "Camera";
+  @State previewAspectRatio: number = 4 / 3;
+  @State benchmarkPixelMap: image.PixelMap | undefined = undefined;
+
+  @StorageProp("launchSeq") @Watch("onLaunchSeqChanged") launchSeq: number = 0;
+
+  private xComponentController: XComponentController = new XComponentController();
+  private canvasSettings: RenderingContextSettings = new RenderingContextSettings(true);
+  private canvasCtx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.canvasSettings);
+
+  private abilityCtx: common.UIAbilityContext | undefined = undefined;
+  private cameraController: CameraController | undefined = undefined;
+  private labels: CocoLabels = CocoLabels.createDefault();
+  private launchOptions: LaunchOptions = defaultLaunchOptions();
+
+  private nativeHandle: number = 0;
+  private cachedBenchmark: BenchmarkImageData | undefined = undefined;
+  private previewSurfaceId: string = "";
+  private activeCameraInfo: CameraStreamInfo | undefined = undefined;
+  private detections: Detection[] = [];
+  private contentWidth: number = 0;
+  private contentHeight: number = 0;
+  private canvasWidth: number = 0;
+  private canvasHeight: number = 0;
+
+  private inferenceBusy: boolean = false;
+  private destroyed: boolean = false;
+  private fpsWindowStartMs: number = 0;
+  private fpsWindowFrames: number = 0;
+  private lastLiveLogMs: number = 0;
+
+  aboutToAppear(): void {
+    this.abilityCtx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const stored = AppStorage.get<LaunchOptions>("launchOptions");
+    this.launchOptions = stored ? stored : defaultLaunchOptions();
+    this.coreMode = this.launchOptions.coreMode;
+    this.confThreshold = this.launchOptions.confThreshold;
+
+    this.cameraController = new CameraController(
+      this.abilityCtx,
+      (yuv: ArrayBuffer, w: number, h: number, stride: number, isNv12: boolean) => {
+        this.onCameraFrame(yuv, w, h, stride, isNv12);
+      },
+      (info: CameraStreamInfo) => {
+        this.activeCameraInfo = info;
+        this.cameraLabel = info.label;
+        const dispRot = this.getDisplayRotationDeg();
+        this.effectiveRotationDeg = this.rotationOverrideDeg >= 0
+          ? this.rotationOverrideDeg
+          : computeDefaultCameraRotation(info.sensorOrientation, dispRot, info.isFrontFacing);
+        const eff = effectiveContentSize(info.analyzeWidth, info.analyzeHeight, this.effectiveRotationDeg);
+        this.contentWidth = eff.width;
+        this.contentHeight = eff.height;
+        if (eff.width > 0 && eff.height > 0) {
+          this.previewAspectRatio = eff.width / eff.height;
+        }
+        this.redrawOverlay();
+      },
+      (message: string) => {
+        this.phase = "error";
+        this.errorMessage = message;
+        this.redrawOverlay();
+      }
+    );
+
+    this.bootstrapEngine();
+  }
+
+  aboutToDisappear(): void {
+    this.destroyed = true;
+    if (this.cameraController) {
+      this.cameraController.close();
+    }
+    if (this.nativeHandle > 0) {
+      const h = this.nativeHandle;
+      this.nativeHandle = 0;
+      RknnNativeBridge.releaseEngine(h);
+    }
+    if (this.cachedBenchmark) {
+      try {
+        this.cachedBenchmark.pixelMap.release();
+      } catch (_err) {}
+      this.cachedBenchmark = undefined;
+    }
+  }
+
+  onLaunchSeqChanged(): void {
+    if (this.nativeHandle <= 0 || this.phase === "initializing") {
+      return;
+    }
+    const stored = AppStorage.get<LaunchOptions>("launchOptions");
+    if (!stored) {
+      return;
+    }
+    this.launchOptions = stored;
+    this.confThreshold = stored.confThreshold;
+    if (stored.coreMode !== this.coreMode) {
+      if (RknnNativeBridge.setCoreMode(this.nativeHandle, stored.coreMode)) {
+        this.coreMode = stored.coreMode;
+      }
+    }
+    if (stored.mode === "benchmark") {
+      this.switchToBenchmark(stored.autoExit);
+    } else {
+      this.switchToCamera();
+    }
+  }
+
+  private getDisplayRotationDeg(): number {
+    try {
+      const disp = display.getDefaultDisplaySync();
+      const rot = disp.rotation;
+      if (rot === 1) return 90;
+      if (rot === 2) return 180;
+      if (rot === 3) return 270;
+      return 0;
+    } catch (_err) {
+      return 0;
+    }
+  }
+
+  private async bootstrapEngine(): Promise<void> {
+    if (!this.abilityCtx) {
+      return;
+    }
+    try {
+      this.labels = await CocoLabels.loadFromRawfile(this.abilityCtx);
+      const modelPath = await AssetExtractor.extractModelToSandbox(this.abilityCtx);
+      const handle = await RknnNativeBridge.initEngine(modelPath, this.coreMode);
+      if (this.destroyed) {
+        if (handle > 0) {
+          RknnNativeBridge.releaseEngine(handle);
+        }
+        return;
+      }
+      if (handle <= 0) {
+        const err = RknnNativeBridge.getLastError(0);
+        this.phase = "error";
+        this.errorMessage = err.length > 0 ? err : "RKNN engine init failed";
+        hilog.error(LOG_DOMAIN, LOG_TAG, "RKNN_ENGINE_FAILED %{public}s", this.errorMessage);
+        this.redrawOverlay();
+        return;
+      }
+
+      this.nativeHandle = handle;
+      const modelInfoRaw = RknnNativeBridge.getModelInfo(handle);
+      const summary: ModelSummary = parseModelSummaryJson(modelInfoRaw);
+      this.modelSummaryText = formatModelHudLine(summary);
+      hilog.info(LOG_DOMAIN, LOG_TAG, "RKNN_ENGINE_READY %{public}s", modelInfoRaw);
+
+      if (this.launchOptions.mode === "benchmark") {
+        await this.switchToBenchmark(this.launchOptions.autoExit);
+      } else {
+        await this.switchToCamera();
+      }
+    } catch (err) {
+      this.phase = "error";
+      this.errorMessage = `Init exception: ${String(err)}`;
+      hilog.error(LOG_DOMAIN, LOG_TAG, "%{public}s", this.errorMessage);
+      this.redrawOverlay();
+    }
+  }
+
+  private async ensureCameraPermission(): Promise<boolean> {
+    if (!this.abilityCtx) {
+      return false;
+    }
+    try {
+      const atMgr = abilityAccessCtrl.createAtManager();
+      const permissions: Array<Permissions> = ["ohos.permission.CAMERA"];
+      const res = await atMgr.requestPermissionsFromUser(this.abilityCtx, permissions);
+      return res.authResults.length > 0 && res.authResults[0] === 0;
+    } catch (err) {
+      hilog.warn(LOG_DOMAIN, LOG_TAG, "Permission request error: %{public}s", String(err));
+      return false;
+    }
+  }
+
+  private async switchToCamera(): Promise<void> {
+    this.phase = "camera";
+    this.detections = [];
+    this.bannerText = "";
+    this.errorMessage = "";
+    this.fps = 0;
+    this.fpsWindowStartMs = Date.now();
+    this.fpsWindowFrames = 0;
+    this.redrawOverlay();
+
+    const granted = await this.ensureCameraPermission();
+    if (!granted) {
+      this.phase = "error";
+      this.errorMessage = "CAMERA permission denied. Tap Mode to run Bus Bench.";
+      this.redrawOverlay();
+      return;
+    }
+    if (this.previewSurfaceId.length > 0 && this.cameraController) {
+      await this.cameraController.open(this.previewSurfaceId);
+    }
+  }
+
+  private async switchToBenchmark(autoExitAfter: boolean): Promise<void> {
+    if (!this.abilityCtx || this.nativeHandle <= 0) {
+      return;
+    }
+    if (this.cameraController) {
+      await this.cameraController.close();
+    }
+    this.phase = "benchmark_running";
+    this.detections = [];
+    this.bannerText = "";
+    this.errorMessage = "";
+    this.redrawOverlay();
+
+    try {
+      if (!this.cachedBenchmark) {
+        this.cachedBenchmark = await AssetExtractor.loadBenchmarkImage(this.abilityCtx);
+      }
+      const benchImg = this.cachedBenchmark;
+      this.benchmarkPixelMap = benchImg.pixelMap;
+      this.contentWidth = benchImg.width;
+      this.contentHeight = benchImg.height;
+
+      const jsonStr = await RknnNativeBridge.runBenchmarkRgba(
+        this.nativeHandle,
+        benchImg.rgbaBuffer,
+        benchImg.width,
+        benchImg.height,
+        this.launchOptions.warmupRuns,
+        this.launchOptions.timedRuns,
+        this.confThreshold,
+        DEFAULT_NMS_THRESHOLD
+      );
+      if (this.destroyed) {
+        return;
+      }
+
+      hilog.info(LOG_DOMAIN, LOG_TAG, "RKNN_BENCHMARK_RESULT %{public}s", jsonStr);
+      const summary: BenchmarkSummary = parseBenchmarkSummaryJson(jsonStr);
+      if (!summary.ok) {
+        this.phase = "error";
+        this.errorMessage = summary.error.length > 0 ? summary.error : "Benchmark failed";
+        this.redrawOverlay();
+        return;
+      }
+
+      this.fps = summary.throughputFps;
+      this.preprocessMs = summary.avgPreprocessMs;
+      this.inferMs = summary.avgInferMs;
+      this.postprocessMs = summary.avgPostprocessMs;
+      this.backend = summary.backend;
+      this.detectionCount = summary.detectionsCount;
+      this.detections = summary.topDetections;
+      this.bannerText = formatBenchmarkBanner(summary);
+      this.phase = "benchmark_done";
+      this.redrawOverlay();
+
+      if (autoExitAfter && this.abilityCtx) {
+        setTimeout(() => {
+          if (this.abilityCtx) {
+            this.abilityCtx.terminateSelf();
+          }
+        }, 500);
+      }
+    } catch (err) {
+      this.phase = "error";
+      this.errorMessage = `Benchmark exception: ${String(err)}`;
+      hilog.error(LOG_DOMAIN, LOG_TAG, "%{public}s", this.errorMessage);
+      this.redrawOverlay();
+    }
+  }
+
+  private onCameraFrame(
+    yuv: ArrayBuffer,
+    width: number,
+    height: number,
+    rowStride: number,
+    isNv12: boolean
+  ): void {
+    if (this.destroyed || this.phase !== "camera" || this.nativeHandle <= 0 || this.inferenceBusy) {
+      return;
+    }
+    this.inferenceBusy = true;
+
+    const rot = this.rotationOverrideDeg >= 0
+      ? this.rotationOverrideDeg
+      : (this.activeCameraInfo
+          ? computeDefaultCameraRotation(
+              this.activeCameraInfo.sensorOrientation,
+              this.getDisplayRotationDeg(),
+              this.activeCameraInfo.isFrontFacing
+            )
+          : 0);
+    const mirror = this.mirrorHorizontal;
+    const conf = this.confThreshold;
+
+    RknnNativeBridge.detectYuv420Sp(
+      this.nativeHandle,
+      yuv,
+      width,
+      height,
+      rot,
+      mirror,
+      conf,
+      DEFAULT_NMS_THRESHOLD,
+      rowStride,
+      isNv12
+    ).then((res: InferenceFrameResult) => {
+      if (!this.destroyed && this.phase === "camera" && res.ok) {
+        const now = Date.now();
+        if (this.fpsWindowStartMs === 0) {
+          this.fpsWindowStartMs = now;
+        }
+        this.fpsWindowFrames += 1;
+        const elapsed = now - this.fpsWindowStartMs;
+        if (elapsed >= 500) {
+          this.fps = (this.fpsWindowFrames * 1000.0) / elapsed;
+          this.fpsWindowFrames = 0;
+          this.fpsWindowStartMs = now;
+        }
+
+        const eff = effectiveContentSize(width, height, rot);
+        this.contentWidth = eff.width;
+        this.contentHeight = eff.height;
+        if (eff.width > 0 && eff.height > 0) {
+          this.previewAspectRatio = eff.width / eff.height;
+        }
+        this.effectiveRotationDeg = rot;
+        this.preprocessMs = res.preprocessMs;
+        this.inferMs = res.inferMs;
+        this.postprocessMs = res.postprocessMs;
+        this.backend = res.backend;
+        this.detectionCount = res.detections.length;
+        this.detections = res.detections;
+        this.redrawOverlay();
+
+        if (now - this.lastLiveLogMs >= 1000) {
+          this.lastLiveLogMs = now;
+          const stats = `{"fps":${this.fps.toFixed(2)},"coreMode":"${coreModeCliName(this.coreMode)}","backend":"${backendLabel(this.backend)}","inferMs":${this.inferMs.toFixed(2)},"preprocessMs":${this.preprocessMs.toFixed(2)},"postprocessMs":${this.postprocessMs.toFixed(2)},"detectionsCount":${this.detectionCount},"rotationDeg":${rot}}`;
+          hilog.info(LOG_DOMAIN, LOG_TAG, "RKNN_LIVE_STATS %{public}s", stats);
+        }
+      }
+    }).catch(() => {}).finally(() => {
+      this.inferenceBusy = false;
+    });
+  }
+
+  private async refreshBenchmarkDetections(): Promise<void> {
+    if (this.phase !== "benchmark_done" || !this.cachedBenchmark || this.nativeHandle <= 0) {
+      return;
+    }
+    const img = this.cachedBenchmark;
+    const res = await RknnNativeBridge.detectRgba(
+      this.nativeHandle,
+      img.rgbaBuffer,
+      img.width,
+      img.height,
+      this.confThreshold,
+      DEFAULT_NMS_THRESHOLD
+    );
+    if (res.ok && this.phase === "benchmark_done") {
+      this.detections = res.detections;
+      this.detectionCount = res.detections.length;
+      this.redrawOverlay();
+    }
+  }
+
+  private redrawOverlay(): void {
+    const w = this.canvasWidth;
+    const h = this.canvasHeight;
+    if (w <= 0 || h <= 0) {
+      return;
+    }
+    const ctx = this.canvasCtx;
+    ctx.clearRect(0, 0, w, h);
+
+    if (this.detections.length > 0 && this.contentWidth > 0 && this.contentHeight > 0) {
+      const vp = computeViewportRect(w, h, this.contentWidth, this.contentHeight);
+      if (!vp.isEmpty) {
+        for (let i = 0; i < this.detections.length; i++) {
+          const det = this.detections[i];
+          const box = mapNormalizedBoxToView(det, vp);
+          if (box.right - box.left < 2 || box.bottom - box.top < 2) {
+            continue;
+          }
+          const color = this.labels.colorFor(det.classId);
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 3;
+          ctx.strokeRect(box.left, box.top, box.right - box.left, box.bottom - box.top);
+
+          const caption = `${this.labels.labelFor(det.classId)} ${box.score.toFixed(2)}`;
+          ctx.font = "bold 14vp sans-serif";
+          const tw = ctx.measureText(caption).width;
+          const pillW = tw + 12;
+          const pillH = 22;
+          const pillX = Math.max(0, Math.min(w - pillW, box.left));
+          const pillY = box.top >= pillH ? box.top - pillH : Math.min(h - pillH, box.top);
+
+          ctx.fillStyle = color;
+          ctx.fillRect(pillX, pillY, pillW, pillH);
+          ctx.fillStyle = "#0F172A";
+          ctx.fillText(caption, pillX + 6, pillY + 16);
+        }
+      }
+    }
+  }
+
+  private phaseTitle(): string {
+    if (this.phase === "initializing") return "INITIALIZING RKNN...";
+    if (this.phase === "camera") return `LIVE ${this.cameraLabel}`;
+    if (this.phase === "benchmark_running") return "BENCHMARK bus.jpg (RUNNING)";
+    if (this.phase === "benchmark_done") return "BENCHMARK bus.jpg";
+    return "ERROR";
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.Bottom }) {
+      // Layer 1: Camera XComponent or Benchmark Image
+      if (this.phase === "camera") {
+        Column() {
+          XComponent({
+            id: "cameraPreview",
+            type: XComponentType.SURFACE,
+            controller: this.xComponentController
+          })
+            .height("100%")
+            .aspectRatio(this.previewAspectRatio)
+            .onLoad(() => {
+              this.previewSurfaceId = this.xComponentController.getXComponentSurfaceId();
+              if (this.phase === "camera" && this.cameraController && !this.cameraController.isRunning()) {
+                this.ensureCameraPermission().then((ok: boolean) => {
+                  if (ok && this.cameraController) {
+                    this.cameraController.open(this.previewSurfaceId);
+                  }
+                });
+              }
+            })
+        }
+        .width("100%")
+        .height("100%")
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+        .backgroundColor("#0B1120")
+      } else if (this.benchmarkPixelMap) {
+        Image(this.benchmarkPixelMap)
+          .width("100%")
+          .height("100%")
+          .objectFit(ImageFit.Contain)
+          .backgroundColor("#0B1120")
+      } else {
+        Column()
+          .width("100%")
+          .height("100%")
+          .backgroundColor("#0B1120")
+      }
+
+      // Layer 2: Bounding-Box Canvas Overlay
+      Canvas(this.canvasCtx)
+        .width("100%")
+        .height("100%")
+        .hitTestBehavior(HitTestMode.None)
+        .onAreaChange((_oldVal: Area, newVal: Area) => {
+          this.canvasWidth = Number(newVal.width);
+          this.canvasHeight = Number(newVal.height);
+          this.redrawOverlay();
+        })
+        .onReady(() => {
+          this.redrawOverlay();
+        })
+
+      // Layer 3: Top-Left HUD Card
+      Column({ space: 4 }) {
+        Text(this.phaseTitle())
+          .fontSize(15)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.phase === "error" ? "#F87171" : (this.phase === "benchmark_done" ? "#34D399" : "#38BDF8"))
+        Text(`NPU: ${coreModeLabel(this.coreMode)}  |  Backend: ${backendLabel(this.backend)}`)
+          .fontSize(13)
+          .fontColor("#F1F5F9")
+        Text(`FPS: ${this.fps.toFixed(1)}  |  Objects: ${this.detectionCount}  |  Conf: ${this.confThreshold.toFixed(2)}`)
+          .fontSize(13)
+          .fontColor("#F1F5F9")
+        Text(`Infer: ${this.inferMs.toFixed(1)}ms  |  Pre: ${this.preprocessMs.toFixed(1)}ms  |  Post: ${this.postprocessMs.toFixed(1)}ms`)
+          .fontSize(13)
+          .fontColor("#F1F5F9")
+        Text(`Model: ${this.modelSummaryText}`)
+          .fontSize(12)
+          .fontColor("#CBD5E1")
+        if (this.phase === "camera") {
+          Text(`Rot: ${this.rotationOverrideDeg >= 0 ? this.rotationOverrideDeg + "°" : "Auto(" + this.effectiveRotationDeg + "°)"}  |  Mirror: ${this.mirrorHorizontal ? "ON" : "OFF"}`)
+            .fontSize(12)
+            .fontColor("#CBD5E1")
+        }
+        if (this.bannerText.length > 0) {
+          Text(this.bannerText)
+            .fontSize(13)
+            .fontWeight(FontWeight.Bold)
+            .fontColor("#ECFDF5")
+            .backgroundColor("#064E3B")
+            .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+            .borderRadius(6)
+        }
+        if (this.errorMessage.length > 0) {
+          Text(this.errorMessage)
+            .fontSize(13)
+            .fontColor("#FECACA")
+            .backgroundColor("#7F1D1D")
+            .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+            .borderRadius(6)
+        }
+      }
+      .alignItems(HorizontalAlign.Start)
+      .padding(12)
+      .backgroundColor("#CC0F172A")
+      .borderRadius(12)
+      .border({ width: 1, color: "#6638BDF8" })
+      .position({ x: 16, y: 16 })
+
+      // Layer 4: Bottom Control Bar
+      Row({ space: 8 }) {
+        Button(this.phase === "camera" ? "Mode: Live" : "Mode: Bench")
+          .fontSize(13)
+          .backgroundColor("#1E293B")
+          .onClick(() => {
+            if (this.phase === "initializing" || this.phase === "benchmark_running") return;
+            if (this.phase === "camera" || this.phase === "error") {
+              this.switchToBenchmark(false);
+            } else {
+              this.switchToCamera();
+            }
+          })
+
+        Button(`NPU: ${coreModeCliName(this.coreMode)}`)
+          .fontSize(13)
+          .backgroundColor("#1E293B")
+          .onClick(() => {
+            if (this.phase === "initializing" || this.phase === "benchmark_running" || this.nativeHandle <= 0) return;
+            const next = nextCoreMode(this.coreMode);
+            if (RknnNativeBridge.setCoreMode(this.nativeHandle, next)) {
+              this.coreMode = next;
+              if (this.phase === "benchmark_done") {
+                this.switchToBenchmark(false);
+              }
+            }
+          })
+
+        Button("Run Bench")
+          .fontSize(13)
+          .backgroundColor("#0F766E")
+          .onClick(() => {
+            if (this.phase === "initializing" || this.phase === "benchmark_running") return;
+            this.switchToBenchmark(false);
+          })
+
+        Button(`Conf ${this.confThreshold.toFixed(2)}`)
+          .fontSize(13)
+          .backgroundColor("#1E293B")
+          .onClick(() => {
+            if (this.phase === "initializing" || this.phase === "benchmark_running") return;
+            this.confThreshold = nextConfThreshold(this.confThreshold);
+            if (this.phase === "benchmark_done") {
+              this.refreshBenchmarkDetections();
+            }
+          })
+
+        Button(`Rot ${this.rotationOverrideDeg >= 0 ? this.rotationOverrideDeg + "°" : "Auto"}`)
+          .fontSize(13)
+          .backgroundColor("#1E293B")
+          .onClick(() => {
+            this.rotationOverrideDeg = nextRotationOverride(this.rotationOverrideDeg);
+          })
+
+        Button(`Mir ${this.mirrorHorizontal ? "ON" : "OFF"}`)
+          .fontSize(13)
+          .backgroundColor("#1E293B")
+          .onClick(() => {
+            this.mirrorHorizontal = !this.mirrorHorizontal;
+          })
+      }
+      .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+      .margin({ bottom: 16 })
+      .backgroundColor("#CC0F172A")
+      .borderRadius(12)
+      .border({ width: 1, color: "#4438BDF8" })
+    }
+    .width("100%")
+    .height("100%")
+    .backgroundColor("#0B1120")
+  }
+}

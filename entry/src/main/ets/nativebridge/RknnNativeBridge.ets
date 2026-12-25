@@ -1,0 +1,248 @@
+import rknnNapi from "librknn_yolo_napi.so";
+
+export enum NpuCoreMode {
+  AUTO = 0,
+  CORE_0 = 1,
+  CORE_0_1 = 2,
+  CORE_0_1_2 = 3,
+  POOL_3_CORES = 4
+}
+
+export enum PreprocessBackend {
+  UNKNOWN = 0,
+  RGA = 1,
+  CPU_FALLBACK = 2
+}
+
+export interface Detection {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  score: number;
+  classId: number;
+}
+
+export interface InferenceFrameResult {
+  ok: boolean;
+  preprocessMs: number;
+  inferMs: number;
+  postprocessMs: number;
+  backend: PreprocessBackend;
+  detections: Detection[];
+}
+
+export function coreModeCliName(mode: NpuCoreMode): string {
+  switch (mode) {
+    case NpuCoreMode.CORE_0:
+      return "CORE_0";
+    case NpuCoreMode.CORE_0_1:
+      return "CORE_0_1";
+    case NpuCoreMode.CORE_0_1_2:
+      return "CORE_0_1_2";
+    case NpuCoreMode.POOL_3_CORES:
+      return "POOL_3_CORES";
+    default:
+      return "AUTO";
+  }
+}
+
+export function coreModeLabel(mode: NpuCoreMode): string {
+  switch (mode) {
+    case NpuCoreMode.CORE_0:
+      return "Core 0";
+    case NpuCoreMode.CORE_0_1:
+      return "Core 0+1";
+    case NpuCoreMode.CORE_0_1_2:
+      return "3-Core (0+1+2)";
+    case NpuCoreMode.POOL_3_CORES:
+      return "3-Pool Parallel";
+    default:
+      return "Auto";
+  }
+}
+
+export function parseCoreMode(raw: string | undefined): NpuCoreMode {
+  if (!raw) {
+    return NpuCoreMode.CORE_0_1_2;
+  }
+  const normalized = raw.trim().toUpperCase();
+  if (normalized === "AUTO" || normalized === "0") {
+    return NpuCoreMode.AUTO;
+  }
+  if (normalized === "CORE_0" || normalized === "1") {
+    return NpuCoreMode.CORE_0;
+  }
+  if (normalized === "CORE_0_1" || normalized === "2") {
+    return NpuCoreMode.CORE_0_1;
+  }
+  if (normalized === "CORE_0_1_2" || normalized === "3") {
+    return NpuCoreMode.CORE_0_1_2;
+  }
+  if (normalized === "POOL_3_CORES" || normalized === "4") {
+    return NpuCoreMode.POOL_3_CORES;
+  }
+  return NpuCoreMode.CORE_0_1_2;
+}
+
+export function backendLabel(backend: PreprocessBackend): string {
+  switch (backend) {
+    case PreprocessBackend.RGA:
+      return "RGA";
+    case PreprocessBackend.CPU_FALLBACK:
+      return "CPU_FALLBACK";
+    default:
+      return "UNKNOWN";
+  }
+}
+
+export function parseBackendFromCode(code: number): PreprocessBackend {
+  if (code === 1) {
+    return PreprocessBackend.RGA;
+  }
+  if (code === 2) {
+    return PreprocessBackend.CPU_FALLBACK;
+  }
+  return PreprocessBackend.UNKNOWN;
+}
+
+export function parseBackendFromName(name: string): PreprocessBackend {
+  const upper = name.trim().toUpperCase();
+  if (upper === "RGA") {
+    return PreprocessBackend.RGA;
+  }
+  if (upper === "CPU_FALLBACK") {
+    return PreprocessBackend.CPU_FALLBACK;
+  }
+  return PreprocessBackend.UNKNOWN;
+}
+
+const WIRE_HEADER_FLOATS = 6;
+const WIRE_BOX_FLOATS = 6;
+
+export function parseWireResult(wire: Float32Array): InferenceFrameResult {
+  if (!wire || wire.length < WIRE_HEADER_FLOATS || wire[0] <= 0) {
+    return {
+      ok: false,
+      preprocessMs: 0,
+      inferMs: 0,
+      postprocessMs: 0,
+      backend: PreprocessBackend.UNKNOWN,
+      detections: []
+    };
+  }
+  const rawCount = Math.max(0, Math.round(wire[5]));
+  const maxByLen = Math.floor((wire.length - WIRE_HEADER_FLOATS) / WIRE_BOX_FLOATS);
+  const count = Math.min(rawCount, maxByLen);
+  const detections: Detection[] = [];
+  let offset = WIRE_HEADER_FLOATS;
+  for (let i = 0; i < count; i++) {
+    detections.push({
+      left: wire[offset + 0],
+      top: wire[offset + 1],
+      right: wire[offset + 2],
+      bottom: wire[offset + 3],
+      score: wire[offset + 4],
+      classId: Math.round(wire[offset + 5])
+    });
+    offset += WIRE_BOX_FLOATS;
+  }
+  return {
+    ok: true,
+    preprocessMs: wire[1],
+    inferMs: wire[2],
+    postprocessMs: wire[3],
+    backend: parseBackendFromCode(Math.round(wire[4])),
+    detections: detections
+  };
+}
+
+export class RknnNativeBridge {
+  static async initEngine(modelPath: string, coreMode: NpuCoreMode): Promise<number> {
+    return await rknnNapi.initEngine(modelPath, coreMode);
+  }
+
+  static releaseEngine(handle: number): void {
+    rknnNapi.releaseEngine(handle);
+  }
+
+  static setCoreMode(handle: number, coreMode: NpuCoreMode): boolean {
+    return rknnNapi.setCoreMode(handle, coreMode);
+  }
+
+  static getLastError(handle: number): string {
+    return rknnNapi.getLastError(handle);
+  }
+
+  static getModelInfo(handle: number): string {
+    return rknnNapi.getModelInfo(handle);
+  }
+
+  static async detectYuv420Sp(
+    handle: number,
+    yuvBuffer: ArrayBuffer,
+    width: number,
+    height: number,
+    rotationDeg: number,
+    mirrorH: boolean,
+    confThreshold: number,
+    nmsThreshold: number,
+    rowStride: number,
+    isNv12: boolean
+  ): Promise<InferenceFrameResult> {
+    const wire = await rknnNapi.detectYuv420Sp(
+      handle,
+      yuvBuffer,
+      width,
+      height,
+      rotationDeg,
+      mirrorH,
+      confThreshold,
+      nmsThreshold,
+      rowStride,
+      isNv12
+    );
+    return parseWireResult(wire);
+  }
+
+  static async detectRgba(
+    handle: number,
+    rgbaBuffer: ArrayBuffer,
+    width: number,
+    height: number,
+    confThreshold: number,
+    nmsThreshold: number
+  ): Promise<InferenceFrameResult> {
+    const wire = await rknnNapi.detectRgba(
+      handle,
+      rgbaBuffer,
+      width,
+      height,
+      confThreshold,
+      nmsThreshold
+    );
+    return parseWireResult(wire);
+  }
+
+  static async runBenchmarkRgba(
+    handle: number,
+    rgbaBuffer: ArrayBuffer,
+    width: number,
+    height: number,
+    warmupRuns: number,
+    timedRuns: number,
+    confThreshold: number,
+    nmsThreshold: number
+  ): Promise<string> {
+    return await rknnNapi.runBenchmarkRgba(
+      handle,
+      rgbaBuffer,
+      width,
+      height,
+      warmupRuns,
+      timedRuns,
+      confThreshold,
+      nmsThreshold
+    );
+  }
+}

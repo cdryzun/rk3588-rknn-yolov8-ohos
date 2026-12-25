@@ -1,0 +1,6 @@
+{
+  "name": "librknn_yolo_napi.so",
+  "types": "./index.d.ts",
+  "version": "1.0.0",
+  "description": "OpenHarmony NAPI bindings for RK3588 RKNN YOLOv8n inference engine"
+}

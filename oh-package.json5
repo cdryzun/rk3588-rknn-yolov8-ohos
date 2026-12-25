@@ -1,0 +1,6 @@
+{
+  "modelVersion": "6.0.0",
+  "description": "RK3588 OpenHarmony real-time YOLOv8n INT8 RKNN detection app",
+  "dependencies": {},
+  "devDependencies": {}
+}

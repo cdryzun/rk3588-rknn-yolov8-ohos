@@ -1,17 +1,32 @@
-# Android build outputs and local paths
-.gradle/
+# OpenHarmony / hvigor / ohpm build artifacts
+.hvigor/
+oh_modules/
+entry/oh_modules/
+entry/build/
+entry/.cxx/
 build/
-app/build/
-app/.cxx/
 local.properties
-*.apk
-*.aab
-*.ap_
+*.hap
+*.hsp
+*.app
 
-# Fetched third-party vendor binaries and RKNN models (reproducible via scripts/fetch_third_party.sh)
-app/src/main/jniLibs/arm64-v8a/librknnrt.so
-app/src/main/jniLibs/arm64-v8a/librga.so
-app/src/main/cpp/third_party/
-app/src/main/assets/models/*.rknn
-app/src/main/assets/test_images/bus.jpg
-app/src/main/assets/labels/coco_80_labels_list.txt
+# Signing secrets and local profiles
+*.p12
+*.p7b
+*.cer
+*.pem
+*.jks
+*.keystore
+
+# Fetched third-party headers and model/test binary assets
+entry/src/main/cpp/third_party/
+entry/src/main/resources/rawfile/models/*.rknn
+entry/src/main/resources/rawfile/test_images/*.jpg
+entry/src/main/resources/rawfile/labels/*.txt
+entry/libs/
+
+# Reports & OS junk
+reports/
+.DS_Store
+__pycache__/
+*.pyc

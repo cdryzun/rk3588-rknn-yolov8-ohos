@@ -1,0 +1,11 @@
+{
+  "name": "entry",
+  "version": "1.0.0",
+  "description": "RK3588 OpenHarmony RKNN YOLOv8 entry HAP",
+  "main": "",
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "librknn_yolo_napi.so": "file:./src/main/cpp/types/librknn_yolo_napi"
+  }
+}
