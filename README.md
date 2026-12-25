@@ -106,6 +106,20 @@ export OHOS_BASE_SDK_HOME=/path/to/ohos-sdk/linux
 
 产物路径：`entry/build/default/outputs/default/entry-default-signed.hap`。
 
+### 2.4 使用 GitHub Releases 制品快速签名
+
+推送 `v*` 标签或手动触发 `Release HAP` 工作流会自动产出未签名 `arm64-v8a` HAP、HIL 验收脚本包与 `SHA256SUMS.txt`。由于 OpenHarmony 调试签名绑定单板 UDID，下载 Release 中的未签名 HAP 后可直接跳过编译、一步签名：
+
+```bash
+export OHOS_BASE_SDK_HOME=/path/to/ohos-sdk/linux
+./scripts/build_and_sign.sh \
+  --sign-only rk3588-rknn-yolov8-ohos-api23-arm64-release-unsigned.hap \
+  --udid <DEVICE_UDID> \
+  --sdk-api 23 \
+  --hapsigner-dist /path/to/hapsigner/dist \
+  --app-feature hos_system_app
+```
+
 ---
 
 ## 3. 安装、命令行控制与 HIL 自动化验收

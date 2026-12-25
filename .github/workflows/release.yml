@@ -1,0 +1,157 @@
+name: Release HAP
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v1.0.0)"
+        required: true
+        type: string
+      sdk_version:
+        description: "OpenHarmony SDK version (6.1=API 23, 7.0=API 24+)"
+        required: false
+        default: "6.1"
+        type: choice
+        options:
+          - "6.1"
+          - "7.0"
+      build_mode:
+        description: "hvigor build mode"
+        required: false
+        default: "release"
+        type: choice
+        options:
+          - "release"
+          - "debug"
+      dry_run:
+        description: "Build and upload workflow artifacts only without publishing GitHub Release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Publish RK3588 OpenHarmony HAP
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up OpenHarmony SDK
+        id: ohos_sdk
+        uses: openharmony-rs/setup-ohos-sdk@v1.0.1
+        with:
+          version: ${{ inputs.sdk_version || '6.1' }}
+          components: "all"
+          fixup-path: true
+          cache: true
+
+      - name: Set up OpenHarmony CLI tools (hvigorw & ohpm)
+        uses: ErBWs/setup-ohos@v2.0.0
+        with:
+          version: "6.1.1.280"
+          cache: true
+
+      - name: Fetch and verify third-party RKNN/RGA assets
+        run: ./scripts/fetch_third_party.sh
+
+      - name: Run quality gates (Shell, C++17, Python HIL tests)
+        run: |
+          bash -n scripts/fetch_third_party.sh
+          bash -n scripts/build_and_sign.sh
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+            -I entry/src/main/cpp \
+            entry/src/main/cpp/tests/test_yolo_postprocess.cpp \
+            entry/src/main/cpp/yolo_postprocess.cpp \
+            -o /tmp/test_yolo_postprocess
+          /tmp/test_yolo_postprocess
+          python3 -m unittest discover -s scripts/tests -p "test_*.py" -v
+          python3 scripts/verify_rknn_hap_hil.py --self-test
+          python3 scripts/verify_rknn_hap_hil.py --dry-run --report-dir /tmp/rknn_ohos_dryrun
+
+      - name: Build unsigned arm64-v8a HAP
+        env:
+          OHOS_BASE_SDK_HOME: ${{ steps.ohos_sdk.outputs.ohos-base-sdk-home }}
+          SDK_API: ${{ steps.ohos_sdk.outputs.api-version }}
+          BUILD_MODE: ${{ inputs.build_mode || 'release' }}
+        run: |
+          unset HOS_SDK_HOME
+          ./scripts/build_and_sign.sh \
+            --build-only \
+            --sdk-api "${SDK_API}" \
+            --sdk-base "${OHOS_BASE_SDK_HOME}" \
+            --build-mode "${BUILD_MODE}"
+
+      - name: Verify HAP payload and dynamic SONAME decoupling
+        run: |
+          HAP="entry/build/default/outputs/default/entry-default-unsigned.hap"
+          test -f "${HAP}"
+          unzip -l "${HAP}" | grep -q "libs/arm64-v8a/librknn_yolo_napi.so"
+          unzip -l "${HAP}" | grep -q "resources/rawfile/models/yolov8n_rk3588_i8.rknn"
+          unzip -l "${HAP}" | grep -q "resources/rawfile/test_images/bus.jpg"
+          TMP_SO="$(mktemp -d)"
+          unzip -p "${HAP}" "libs/arm64-v8a/librknn_yolo_napi.so" > "${TMP_SO}/librknn_yolo_napi.so"
+          NEEDED="$(readelf -d "${TMP_SO}/librknn_yolo_napi.so" | grep NEEDED || true)"
+          echo "${NEEDED}"
+          if echo "${NEEDED}" | grep -qE "librknnrt|librga"; then
+            echo "[ERROR] librknn_yolo_napi.so must dlopen librknnrt/librga dynamically" >&2
+            exit 1
+          fi
+          rm -rf "${TMP_SO}"
+
+      - name: Prepare release artifacts and SHA-256 sums
+        env:
+          SDK_API: ${{ steps.ohos_sdk.outputs.api-version }}
+          BUILD_MODE: ${{ inputs.build_mode || 'release' }}
+        run: |
+          mkdir -p dist
+          HAP_NAME="rk3588-rknn-yolov8-ohos-api${SDK_API}-arm64-${BUILD_MODE}-unsigned.hap"
+          cp entry/build/default/outputs/default/entry-default-unsigned.hap "dist/${HAP_NAME}"
+          tar -czf dist/rk3588-rknn-yolov8-ohos-hil-tools.tar.gz \
+            scripts/verify_rknn_hap_hil.py \
+            scripts/build_and_sign.sh \
+            README.md
+          (
+            cd dist
+            sha256sum "${HAP_NAME}" rk3588-rknn-yolov8-ohos-hil-tools.tar.gz > SHA256SUMS.txt
+          )
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rk3588-rknn-yolov8-ohos-${{ inputs.tag || github.ref_name }}
+          path: dist/*
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: ${{ !inputs.dry_run }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          body: |
+            OpenHarmony standard-system build for RK3588 (API ${{ steps.ohos_sdk.outputs.api-version }} / arm64-v8a).
+
+            Because OpenHarmony debug profiles bind to the target board UDID, the release publishes an unsigned HAP ready for local one-command signing:
+
+            ```bash
+            hdc shell bm get -u
+            ./scripts/build_and_sign.sh \
+              --sign-only rk3588-rknn-yolov8-ohos-api${{ steps.ohos_sdk.outputs.api-version }}-arm64-${{ inputs.build_mode || 'release' }}-unsigned.hap \
+              --udid <DEVICE_UDID> \
+              --sdk-api ${{ steps.ohos_sdk.outputs.api-version }} \
+              --app-feature hos_system_app
+            hdc install -r rk3588-rknn-yolov8-ohos-api${{ steps.ohos_sdk.outputs.api-version }}-arm64-${{ inputs.build_mode || 'release' }}-unsigned-signed.hap
+            ```
+          files: |
+            dist/*.hap
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
