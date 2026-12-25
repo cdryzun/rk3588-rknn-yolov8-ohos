@@ -75,6 +75,27 @@ export class CameraController {
     return this.running;
   }
 
+  applyPreviewRotation(rotationDeg: number): void {
+    if (!this.previewOutput) {
+      return;
+    }
+    const normalized = ((Math.round(rotationDeg / 90) * 90) % 360 + 360) % 360;
+    let imgRot = camera.ImageRotation.ROTATION_0;
+    if (normalized === 90) {
+      imgRot = camera.ImageRotation.ROTATION_90;
+    } else if (normalized === 180) {
+      imgRot = camera.ImageRotation.ROTATION_180;
+    } else if (normalized === 270) {
+      imgRot = camera.ImageRotation.ROTATION_270;
+    }
+    try {
+      this.previewOutput.setPreviewRotation(imgRot, false);
+      hilog.info(LOG_DOMAIN, LOG_TAG, "Applied preview rotation: %{public}d", normalized);
+    } catch (err) {
+      hilog.warn(LOG_DOMAIN, LOG_TAG, "setPreviewRotation(%{public}d) unsupported: %{public}s", normalized, String(err));
+    }
+  }
+
   async open(previewSurfaceId: string): Promise<void> {
     if (this.running || this.opening) {
       return;
@@ -109,8 +130,11 @@ export class CameraController {
         return;
       }
 
-      const previewProfile = selectProfile(previewProfiles, 1280, 720);
-      const analyzeProfile = selectProfile(previewProfiles, 640, 480);
+      // Match preview and analyze profile size so OpenHarmony V4L2 ForkNode memcpy_s
+      // copies full frames cleanly without destMax < srcSize truncation/zeroing.
+      const sharedProfile = selectProfile(previewProfiles, 640, 480);
+      const previewProfile = sharedProfile;
+      const analyzeProfile = sharedProfile;
 
       const receiverSize: image.Size = {
         width: analyzeProfile.size.width,

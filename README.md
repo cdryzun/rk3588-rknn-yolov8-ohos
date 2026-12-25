@@ -54,9 +54,11 @@ flowchart LR
 | `bus.jpg` 基准 (`CORE_0`, 30 runs) | `CPU_FALLBACK` | **23.29 FPS** | 21.50 ms | 1.67 ms | 5 目标（1 bus + 4 person） |
 | `bus.jpg` 基准 (`CORE_0_1_2`, 30 runs) | `CPU_FALLBACK` | **24.73 FPS** | 21.05 ms | 1.43 ms | 5 目标（1 bus + 4 person） |
 | `bus.jpg` 基准 (`POOL_3_CORES`, 30~60 runs) | `CPU_FALLBACK` | **111.97 ~ 114.99 FPS** | 23.1 ~ 24.1 ms | 1.8 ~ 2.3 ms | 5 目标；NPU 负载峰值 `Core0: 40%, Core1: 41%, Core2: 39%` |
-| OV13855 实时预览 (`CORE_0_1_2`, `1280x960` 预览 + `640x480` 推理) | `CPU_FALLBACK` | **8.3 ~ 10.5 FPS** | 21.6 ~ 23.6 ms | 1.6 ~ 2.4 ms | NPU 持续非零负载（`Core0: 15%, Core1: 1%, Core2: 1%`） |
+| OV13855 实时预览 (`CORE_0_1_2`, `640x480` 共享预览/推理流) | `CPU_FALLBACK` | **8.1 ~ 9.8 FPS** | 20.5 ~ 21.7 ms | 1.6 ms | 预览与推理双路 `270°` 同步正显，检测框像素级对齐 |
 
 说明：上述数据为板端 `/dev/rga` 保持默认 `0660` 权限（`CPU_FALLBACK`）下的实测值；若系统镜像在 `ueventd` 中对应用开放 `/dev/rga`，预处理将自动切换至 `RGA` 硬件加速，实时摄像头端到端帧率可进一步提升。
+
+![Orange Pi 5 Plus OpenHarmony 6.1 LTS OV13855 Live Camera Detection](docs/images/live_camera_ov13855_ohos.jpg)
 
 ---
 
@@ -171,5 +173,6 @@ python3 scripts/verify_rknn_hap_hil.py \
 
 1. **Linux 6.6 主线 Binder 与 `hos_system_app` 签名说明**：在未合入异步 Binder `sender_pid` 补丁的 Linux 6.6 OpenHarmony 6.1 镜像上，`render_service` 的 `COMMIT_TRANSACTION` 对普通三方应用（`hos_normal_app`）校验 `callingPid == commandPid` 时会读到 `callingPid = 0`，导致窗口绘制命令被拦截而停留在启动页。在镜像修复该内核/RS 问题前，构建调试包请使用 `--app-feature hos_system_app`（脚本默认）；在已修复内核或 OpenHarmony 7.0+ 镜像上可直接切换回 `--app-feature hos_normal_app`。
 2. **`/dev/rga` 沙箱权限与 `CPU_FALLBACK`**：当前 OpenHarmony 6.1 镜像中 `/dev/rga` 权限为 `crw-rw---- system vendor_mpp_driver`，普通应用沙箱无法直接打开，应用会记录一次告警并自动回退至 `CPU_FALLBACK`。
-3. **首次运行摄像头权限弹窗**：首次在真机启动 `mode=camera` 时会弹出系统相机权限确认框，点击允许后即可持续实时推理。
-4. **上游开源致谢**：核心 C++17 引擎与后处理源自 [cdryzun/rk3588-rknn-yolov8-android](https://github.com/cdryzun/rk3588-rknn-yolov8-android)；模型权重与样例资产来自 `airockchip/rknn-toolkit2`、`airockchip/rknn_model_zoo` 与 `HanzoHuang/YOLOv8-RKNN2-Ultralytics`。
+3. **OpenHarmony V4L2 `ForkNode` 分辨率约束与预览/推理同步旋转**：OpenHarmony 标准系统 V4L2 Camera HAL 的 `ForkNode::CopyBufferToForkBuffer` 直接以 `memcpy_s` 将主预览流拷贝到分析流，不支持跨分辨率缩放；当预览流与分析流分辨率不一致时分析流缓冲区会被清零，因此 `CameraController` 固定对双路流使用一致的 `640x480` 配置。同时，OpenHarmony `display.rotation` 采用顺时针定义（与 `PreviewOutput::GetPreviewRotation` 一致，后摄为 `(sensor + display) % 360`），`Index.ets` 与 `CameraController.applyPreviewRotation()` 会将自动或手动旋转角同步作用于 `XComponent` 预览表面与 NPU 输入张量，保证正显与检测框像素对齐。
+4. **首次运行摄像头权限弹窗**：首次在真机启动 `mode=camera` 时会弹出系统相机权限确认框，点击允许后即可持续实时推理。
+5. **上游开源致谢**：核心 C++17 引擎与后处理源自 [cdryzun/rk3588-rknn-yolov8-android](https://github.com/cdryzun/rk3588-rknn-yolov8-android)；模型权重与样例资产来自 `airockchip/rknn-toolkit2`、`airockchip/rknn_model_zoo` 与 `HanzoHuang/YOLOv8-RKNN2-Ultralytics`。

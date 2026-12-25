@@ -36,7 +36,8 @@ export function computeDefaultCameraRotation(
 ): number {
   const sensor = normalizeRightAngle(sensorOrientation);
   const display = normalizeRightAngle(displayRotationDeg);
-  const raw = isFrontFacing ? (sensor + display) % 360 : (sensor - display + 360) % 360;
+  // OpenHarmony display.rotation is clockwise (PreviewOutput::GetPreviewRotation uses (display + sensor) % 360 for back camera).
+  const raw = isFrontFacing ? (sensor - display + 360) % 360 : (sensor + display) % 360;
   return normalizeRightAngle(raw);
 }
 

@@ -115,6 +115,9 @@ struct Index {
         if (eff.width > 0 && eff.height > 0) {
           this.previewAspectRatio = eff.width / eff.height;
         }
+        if (this.cameraController) {
+          this.cameraController.applyPreviewRotation(this.effectiveRotationDeg);
+        }
         this.redrawOverlay();
       },
       (message: string) => {
@@ -628,6 +631,32 @@ struct Index {
           .backgroundColor("#1E293B")
           .onClick(() => {
             this.rotationOverrideDeg = nextRotationOverride(this.rotationOverrideDeg);
+            const nextRot = this.rotationOverrideDeg >= 0
+              ? this.rotationOverrideDeg
+              : (this.activeCameraInfo
+                  ? computeDefaultCameraRotation(
+                      this.activeCameraInfo.sensorOrientation,
+                      this.getDisplayRotationDeg(),
+                      this.activeCameraInfo.isFrontFacing
+                    )
+                  : 0);
+            this.effectiveRotationDeg = nextRot;
+            if (this.activeCameraInfo) {
+              const eff = effectiveContentSize(
+                this.activeCameraInfo.analyzeWidth,
+                this.activeCameraInfo.analyzeHeight,
+                nextRot
+              );
+              this.contentWidth = eff.width;
+              this.contentHeight = eff.height;
+              if (eff.width > 0 && eff.height > 0) {
+                this.previewAspectRatio = eff.width / eff.height;
+              }
+            }
+            if (this.cameraController) {
+              this.cameraController.applyPreviewRotation(nextRot);
+            }
+            this.redrawOverlay();
           })
 
         Button(`Mir ${this.mirrorHorizontal ? "ON" : "OFF"}`)
