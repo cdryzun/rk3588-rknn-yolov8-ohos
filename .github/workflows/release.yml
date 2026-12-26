@@ -81,6 +81,11 @@ jobs:
             entry/src/main/cpp/tests/test_ocr_postprocess.cpp \
             entry/src/main/cpp/ocr_postprocess.cpp \
             -o /tmp/test_ocr_postprocess
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+            -I entry/src/main/cpp \
+            entry/src/main/cpp/tests/test_lowlight_utils.cpp \
+            -o /tmp/test_lowlight_utils
+          /tmp/test_lowlight_utils
           /tmp/test_ocr_postprocess
           /tmp/test_yolo_postprocess
           python3 -m unittest discover -s scripts/tests -p "test_*.py" -v

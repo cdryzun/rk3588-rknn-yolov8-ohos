@@ -25,6 +25,7 @@ add_library(rknn_yolo_napi SHARED
     yolo_postprocess.cpp
     ocr_postprocess.cpp
     rknn_ocr_engine.cpp
+    lowlight_enhancer.cpp
 )
 
 target_include_directories(rknn_yolo_napi PRIVATE

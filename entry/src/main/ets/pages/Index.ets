@@ -23,6 +23,7 @@ import {
   formatModelHudLine,
   nextConfThreshold,
   nextCoreMode,
+  nextLowLightMode,
   nextModelPreset,
   nextRotationOverride,
   parseBenchmarkSummaryJson,
@@ -31,6 +32,7 @@ import {
 import {
   Detection,
   InferenceFrameResult,
+  LowLightMode,
   NpuCoreMode,
   OcrFrameResult,
   OcrTextItem,
@@ -38,7 +40,8 @@ import {
   RknnNativeBridge,
   backendLabel,
   coreModeCliName,
-  coreModeLabel
+  coreModeLabel,
+  lowLightModeLabel
 } from "../nativebridge/RknnNativeBridge";
 
 const LOG_DOMAIN = 0x3200;
@@ -55,6 +58,10 @@ struct Index {
   @State ocrEnabled: boolean = true;
   @State ocrCount: number = 0;
   @State ocrMs: number = 0;
+  @State lowLightMode: LowLightMode = LowLightMode.AUTO;
+  @State lowLightApplied: boolean = false;
+  @State enhanceMs: number = 0;
+  @State meanLuma: number = 0;
   @State rotationOverrideDeg: number = -1;
   @State mirrorHorizontal: boolean = false;
   @State effectiveRotationDeg: number = 0;
@@ -114,6 +121,7 @@ struct Index {
     this.confThreshold = this.launchOptions.confThreshold;
     this.modelId = this.launchOptions.modelId;
     this.ocrEnabled = this.launchOptions.ocrEnabled;
+    this.lowLightMode = this.launchOptions.lowLightMode;
 
     this.cameraController = new CameraController(
       this.abilityCtx,
@@ -183,6 +191,8 @@ struct Index {
     this.confThreshold = stored.confThreshold;
     this.ocrEnabled = stored.ocrEnabled;
     if (!this.ocrEnabled) { this.ocrItems = []; this.ocrCount = 0; }
+    this.lowLightMode = stored.lowLightMode;
+    RknnNativeBridge.setLowLightMode(this.nativeHandle, this.lowLightMode);
     if (stored.modelId !== this.modelId) {
       this.switchModel(stored.modelId, stored.mode, stored.autoExit);
       return;
@@ -236,6 +246,15 @@ struct Index {
       }
 
       this.nativeHandle = handle;
+      try {
+        const llPath = await AssetExtractor.extractLowLightModelToSandbox(this.abilityCtx);
+        const llOk = await RknnNativeBridge.initLowLight(handle, llPath);
+        RknnNativeBridge.setLowLightMode(handle, this.lowLightMode);
+        hilog.info(LOG_DOMAIN, LOG_TAG, "RKNN_LOWLIGHT_READY ok=%{public}s mode=%{public}s",
+          llOk ? "true" : "false", lowLightModeLabel(this.lowLightMode));
+      } catch (llErr) {
+        hilog.warn(LOG_DOMAIN, LOG_TAG, "RKNN_LOWLIGHT_UNAVAILABLE %{public}s", String(llErr));
+      }
       const modelInfoRaw = RknnNativeBridge.getModelInfo(handle);
       const summary: ModelSummary = parseModelSummaryJson(modelInfoRaw);
       this.modelSummaryText = formatModelHudLine(summary, this.modelId);
@@ -337,6 +356,11 @@ struct Index {
         return;
       }
       this.nativeHandle = handle;
+      try {
+        const llPath = await AssetExtractor.extractLowLightModelToSandbox(this.abilityCtx);
+        await RknnNativeBridge.initLowLight(handle, llPath);
+        RknnNativeBridge.setLowLightMode(handle, this.lowLightMode);
+      } catch (_llErr) {}
       const modelInfoRaw = RknnNativeBridge.getModelInfo(handle);
       const summary: ModelSummary = parseModelSummaryJson(modelInfoRaw);
       this.modelSummaryText = formatModelHudLine(summary, this.modelId);
@@ -544,6 +568,9 @@ struct Index {
         this.preprocessMs = res.preprocessMs;
         this.inferMs = res.inferMs;
         this.postprocessMs = res.postprocessMs;
+        this.enhanceMs = res.enhanceMs;
+        this.meanLuma = res.meanLuma;
+        this.lowLightApplied = res.lowLightApplied;
         this.backend = res.backend;
         const finalDets = this.temporalSmooth ? this.smoother.update(res.detections) : res.detections;
         this.detectionCount = finalDets.length;
@@ -553,7 +580,8 @@ struct Index {
         if (now - this.lastLiveLogMs >= 1000) {
           this.lastLiveLogMs = now;
           const stats = `{"fps":${this.fps.toFixed(2)},"model":"${this.modelId}","stabilizer":${this.temporalSmooth},"coreMode":"${coreModeCliName(this.coreMode)}","backend":"${backendLabel(this.backend)}","inferMs":${this.inferMs.toFixed(2)},"preprocessMs":${this.preprocessMs.toFixed(2)},"postprocessMs":${this.postprocessMs.toFixed(2)},"detectionsCount":${this.detectionCount},"ocrCount":${this.ocrCount},"ocrMs":${this.ocrMs.toFixed(1)},"ocrTexts":${JSON.stringify(this.ocrItems.map((it: OcrTextItem) => it.text))},"rotationDeg":${rot}}`;
-          hilog.info(LOG_DOMAIN, LOG_TAG, "RKNN_LIVE_STATS %{public}s", stats);
+          const llStats = stats.slice(0, -1) + `,"lowlight":"${lowLightModeLabel(this.lowLightMode)}","ll_applied":${this.lowLightApplied},"ll_ms":${this.enhanceMs.toFixed(1)},"luma":${this.meanLuma.toFixed(1)}}`;
+          hilog.info(LOG_DOMAIN, LOG_TAG, "RKNN_LIVE_STATS %{public}s", llStats);
         }
       }
     }).catch(() => {}).finally(() => {
@@ -651,6 +679,14 @@ struct Index {
     }
   }
 
+  private lowLightHudText(): string {
+    const modeName = lowLightModeLabel(this.lowLightMode);
+    if (this.lowLightApplied) {
+      return `${modeName} -> ON (${this.enhanceMs.toFixed(1)}ms Core1)  |  Y=${this.meanLuma.toFixed(0)}`;
+    }
+    return `${modeName} (OFF)  |  Y=${this.meanLuma.toFixed(0)}`;
+  }
+
   private phaseTitle(): string {
     if (this.phase === "initializing") return "INITIALIZING RKNN...";
     if (this.phase === "camera") return `LIVE ${this.cameraLabel}`;
@@ -739,6 +775,9 @@ struct Index {
           Text(`Rot: ${this.rotationOverrideDeg >= 0 ? this.rotationOverrideDeg + "°" : "Auto(" + this.effectiveRotationDeg + "°)"}  |  OCR: ${this.ocrEnabled ? (this.ocrHandle > 0 ? this.ocrCount + " (" + this.ocrMs.toFixed(0) + "ms)" : "LOADING") : "OFF"}`)
             .fontSize(12)
             .fontColor("#CBD5E1")
+          Text(`LowLight: ${this.lowLightHudText()}`)
+            .fontSize(12)
+            .fontColor(this.lowLightApplied ? "#FBBF24" : "#CBD5E1")
         }
         if (this.bannerText.length > 0) {
           Text(this.bannerText)
@@ -870,6 +909,21 @@ struct Index {
               this.ocrCount = 0;
               this.redrawOverlay();
             }
+          })
+        Button(`LL ${lowLightModeLabel(this.lowLightMode)}`)
+          .fontSize(13)
+          .backgroundColor(
+            this.lowLightMode === LowLightMode.ON
+              ? "#B45309"
+              : (this.lowLightApplied ? "#0F766E" : "#1E293B")
+          )
+          .onClick(() => {
+            const next = nextLowLightMode(this.lowLightMode);
+            this.lowLightMode = next;
+            if (this.nativeHandle > 0) {
+              RknnNativeBridge.setLowLightMode(this.nativeHandle, next);
+            }
+            this.smoother.reset();
           })
         Button(`Mir ${this.mirrorHorizontal ? "ON" : "OFF"}`)
           .fontSize(13)

@@ -5,10 +5,12 @@ import {
 } from "./AssetExtractor";
 import {
   Detection,
+  LowLightMode,
   NpuCoreMode,
   PreprocessBackend,
   parseBackendFromName,
-  parseCoreMode
+  parseCoreMode,
+  parseLowLightMode
 } from "../nativebridge/RknnNativeBridge";
 
 export type LaunchMode = "camera" | "benchmark";
@@ -19,6 +21,7 @@ export interface LaunchOptions {
   coreMode: NpuCoreMode;
   modelId: ModelPresetId;
   ocrEnabled: boolean;
+  lowLightMode: LowLightMode;
   warmupRuns: number;
   timedRuns: number;
   confThreshold: number;
@@ -71,6 +74,7 @@ export function defaultLaunchOptions(): LaunchOptions {
     coreMode: NpuCoreMode.CORE_0_1_2,
     modelId: DEFAULT_MODEL_ID,
     ocrEnabled: true,
+    lowLightMode: LowLightMode.AUTO,
     warmupRuns: DEFAULT_WARMUP_RUNS,
     timedRuns: DEFAULT_TIMED_RUNS,
     confThreshold: DEFAULT_CONF_THRESHOLD,
@@ -128,6 +132,10 @@ export function parseLaunchOptionsFromParams(params: Record<string, Object> | un
     const low = ocrVal.trim().toLowerCase();
     opts.ocrEnabled = !(low === "false" || low === "0" || low === "off" || low === "no");
   }
+  const llVal = params["lowlight"];
+  if (typeof llVal === "string") {
+    opts.lowLightMode = parseLowLightMode(llVal);
+  }
   const warmupVal = params["warmup"];
   if (typeof warmupVal === "number" && isFinite(warmupVal)) {
     opts.warmupRuns = Math.max(0, Math.min(50, Math.round(warmupVal)));
@@ -184,6 +192,12 @@ export function nextConfThreshold(current: number): number {
 export function nextRotationOverride(current: number): number {
   const idx = ROTATION_OVERRIDE_CYCLE.indexOf(current);
   return idx < 0 ? -1 : ROTATION_OVERRIDE_CYCLE[(idx + 1) % ROTATION_OVERRIDE_CYCLE.length];
+}
+
+export function nextLowLightMode(current: LowLightMode): LowLightMode {
+  if (current === LowLightMode.AUTO) return LowLightMode.ON;
+  if (current === LowLightMode.ON) return LowLightMode.OFF;
+  return LowLightMode.AUTO;
 }
 
 export function formatModelHudLine(m: ModelSummary, modelId: ModelPresetId = DEFAULT_MODEL_ID): string {

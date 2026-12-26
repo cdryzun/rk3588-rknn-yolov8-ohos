@@ -14,6 +14,37 @@ export enum PreprocessBackend {
   CPU_FALLBACK = 2
 }
 
+export enum LowLightMode {
+  OFF = 0,
+  AUTO = 1,
+  ON = 2
+}
+
+export function lowLightModeLabel(mode: LowLightMode): string {
+  switch (mode) {
+    case LowLightMode.ON:
+      return "ON";
+    case LowLightMode.AUTO:
+      return "Auto";
+    default:
+      return "OFF";
+  }
+}
+
+export function parseLowLightMode(raw: string | undefined): LowLightMode {
+  if (!raw) {
+    return LowLightMode.AUTO;
+  }
+  const s = raw.trim().toLowerCase();
+  if (s === "off" || s === "0" || s === "false") {
+    return LowLightMode.OFF;
+  }
+  if (s === "on" || s === "2" || s === "true") {
+    return LowLightMode.ON;
+  }
+  return LowLightMode.AUTO;
+}
+
 export interface Detection {
   left: number;
   top: number;
@@ -28,6 +59,9 @@ export interface InferenceFrameResult {
   preprocessMs: number;
   inferMs: number;
   postprocessMs: number;
+  enhanceMs: number;
+  meanLuma: number;
+  lowLightApplied: boolean;
   backend: PreprocessBackend;
   detections: Detection[];
 }
@@ -117,7 +151,7 @@ export function parseBackendFromName(name: string): PreprocessBackend {
   return PreprocessBackend.UNKNOWN;
 }
 
-const WIRE_HEADER_FLOATS = 6;
+const WIRE_HEADER_FLOATS = 9;
 const WIRE_BOX_FLOATS = 6;
 
 export function parseWireResult(wire: Float32Array): InferenceFrameResult {
@@ -127,6 +161,9 @@ export function parseWireResult(wire: Float32Array): InferenceFrameResult {
       preprocessMs: 0,
       inferMs: 0,
       postprocessMs: 0,
+      enhanceMs: 0,
+      meanLuma: 0,
+      lowLightApplied: false,
       backend: PreprocessBackend.UNKNOWN,
       detections: []
     };
@@ -152,6 +189,9 @@ export function parseWireResult(wire: Float32Array): InferenceFrameResult {
     preprocessMs: wire[1],
     inferMs: wire[2],
     postprocessMs: wire[3],
+    enhanceMs: wire[6],
+    meanLuma: wire[7],
+    lowLightApplied: wire[8] > 0.5,
     backend: parseBackendFromCode(Math.round(wire[4])),
     detections: detections
   };
@@ -186,6 +226,14 @@ export class RknnNativeBridge {
 
   static setCoreMode(handle: number, coreMode: NpuCoreMode): boolean {
     return rknnNapi.setCoreMode(handle, coreMode);
+  }
+
+  static async initLowLight(handle: number, modelPath: string): Promise<boolean> {
+    return await rknnNapi.initLowLight(handle, modelPath);
+  }
+
+  static setLowLightMode(handle: number, mode: LowLightMode): boolean {
+    return rknnNapi.setLowLightMode(handle, mode);
   }
 
   static getLastError(handle: number): string {

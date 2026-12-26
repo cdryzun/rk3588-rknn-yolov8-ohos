@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "lowlight_enhancer.h"
 #include "rga_preprocessor.h"
 #include "rknn_api.h"
 #include "rknn_contract.h"
@@ -66,6 +67,8 @@ public:
 
     bool Init(const std::string& model_path, CoreMode core_mode);
     bool SetCoreMode(CoreMode core_mode);
+    bool InitLowLight(const std::string& model_path);
+    void SetLowLightMode(LowLightMode mode);
 
     std::string GetLastError() const;
     std::string GetModelInfoJson() const;
@@ -132,6 +135,7 @@ private:
     std::atomic<uint32_t> rr_counter_{0};
 
     RgaPreprocessor preprocessor_;
+    LowLightEnhancer lowlight_;
 
     int input_w_ = 0;
     int input_h_ = 0;

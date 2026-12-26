@@ -1,6 +1,8 @@
 export const initEngine: (modelPath: string, coreMode: number) => Promise<number>;
 export const releaseEngine: (handle: number) => void;
 export const setCoreMode: (handle: number, coreMode: number) => boolean;
+export const initLowLight: (handle: number, modelPath: string) => Promise<boolean>;
+export const setLowLightMode: (handle: number, mode: number) => boolean;
 export const getLastError: (handle: number) => string;
 export const getModelInfo: (handle: number) => string;
 export const detectYuv420Sp: (

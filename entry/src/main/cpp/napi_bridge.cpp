@@ -19,6 +19,7 @@
 namespace {
 
 using rknnyolo::CoreMode;
+using rknnyolo::LowLightMode;
 using rknnyolo::InferenceResult;
 using rknnyolo::PreprocessBackend;
 using rknnyolo::RknnEngine;
@@ -153,6 +154,9 @@ napi_value PackInferenceResultToFloat32Array(napi_env env, const InferenceResult
     wire[3] = result.postprocess_ms;
     wire[4] = static_cast<float>(static_cast<int32_t>(result.backend));
     wire[5] = static_cast<float>(count);
+    wire[6] = result.enhance_ms;
+    wire[7] = result.mean_luma;
+    wire[8] = result.lowlight_applied ? 1.0f : 0.0f;
 
     size_t offset = static_cast<size_t>(kWireHeaderFloats);
     for (size_t i = 0; i < count; ++i) {
@@ -839,12 +843,88 @@ napi_value NapiDetectOcrYuv420Sp(napi_env env, napi_callback_info info) {
     return promise;
 }
 
+struct InitLowLightWorkData {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::shared_ptr<RknnEngine> engine;
+    std::string model_path;
+    bool ok = false;
+};
+
+void ExecuteInitLowLight(napi_env, void* raw) {
+    auto* data = static_cast<InitLowLightWorkData*>(raw);
+    if (data->engine) {
+        data->ok = data->engine->InitLowLight(data->model_path);
+    }
+}
+
+void CompleteInitLowLight(napi_env env, napi_status, void* raw) {
+    auto* data = static_cast<InitLowLightWorkData*>(raw);
+    napi_value res = nullptr;
+    napi_get_boolean(env, data->ok, &res);
+    napi_resolve_deferred(env, data->deferred, res);
+    napi_delete_async_work(env, data->work);
+    delete data;
+}
+
+napi_value NapiInitLowLight(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    napi_deferred deferred = nullptr;
+    napi_value promise = nullptr;
+    napi_create_promise(env, &deferred, &promise);
+    int32_t handle = 0;
+    std::string model_path;
+    if (argc < 2 ||
+        napi_get_value_int32(env, args[0], &handle) != napi_ok ||
+        !ReadStringArg(env, args[1], &model_path)) {
+        napi_value f = nullptr;
+        napi_get_boolean(env, false, &f);
+        napi_resolve_deferred(env, deferred, f);
+        return promise;
+    }
+    auto* data = new InitLowLightWorkData();
+    data->deferred = deferred;
+    data->engine = LookupEngine(handle);
+    data->model_path = std::move(model_path);
+    napi_value work_name = MakeNapiString(env, "RknnInitLowLight");
+    napi_create_async_work(env, nullptr, work_name, ExecuteInitLowLight, CompleteInitLowLight, data, &data->work);
+    napi_queue_async_work(env, data->work);
+    return promise;
+}
+
+napi_value NapiSetLowLightMode(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t handle = 0;
+    int32_t mode_code = 0;
+    bool ok = false;
+    if (argc >= 2 &&
+        napi_get_value_int32(env, args[0], &handle) == napi_ok &&
+        napi_get_value_int32(env, args[1], &mode_code) == napi_ok &&
+        mode_code >= static_cast<int32_t>(LowLightMode::OFF) &&
+        mode_code <= static_cast<int32_t>(LowLightMode::ON)) {
+        auto engine = LookupEngine(handle);
+        if (engine) {
+            engine->SetLowLightMode(static_cast<LowLightMode>(mode_code));
+            ok = true;
+        }
+    }
+    napi_value out = nullptr;
+    napi_get_boolean(env, ok, &out);
+    return out;
+}
+
 EXTERN_C_START
 static napi_value InitModule(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
         {"initEngine", nullptr, NapiInitEngine, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"releaseEngine", nullptr, NapiReleaseEngine, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setCoreMode", nullptr, NapiSetCoreMode, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"initLowLight", nullptr, NapiInitLowLight, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setLowLightMode", nullptr, NapiSetLowLightMode, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getLastError", nullptr, NapiGetLastError, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getModelInfo", nullptr, NapiGetModelInfo, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"detectYuv420Sp", nullptr, NapiDetectYuv420Sp, nullptr, nullptr, nullptr, napi_default, nullptr},

@@ -538,12 +538,30 @@ InferenceResult RknnEngine::DetectYuv420Sp(const uint8_t* yuv,
         return res;
     }
 
-    return RunSinglePreprocessed(rgb_input,
-                                 meta,
-                                 backend,
-                                 ElapsedMs(t_pre_start, t_pre_end),
-                                 conf_threshold,
-                                 nms_threshold);
+    float mean_luma = 0.0f;
+    float enhance_ms = 0.0f;
+    bool lowlight_applied = false;
+    lowlight_.ProcessIfNeeded(
+        rgb_input.data(), input_w_, input_h_, meta, &mean_luma, &enhance_ms, &lowlight_applied);
+
+    InferenceResult out = RunSinglePreprocessed(rgb_input,
+                                                meta,
+                                                backend,
+                                                ElapsedMs(t_pre_start, t_pre_end),
+                                                conf_threshold,
+                                                nms_threshold);
+    out.mean_luma = mean_luma;
+    out.enhance_ms = enhance_ms;
+    out.lowlight_applied = lowlight_applied;
+    return out;
+}
+
+bool RknnEngine::InitLowLight(const std::string& model_path) {
+    return lowlight_.Init(model_path);
+}
+
+void RknnEngine::SetLowLightMode(LowLightMode mode) {
+    lowlight_.SetMode(mode);
 }
 
 InferenceResult RknnEngine::DetectRgba(const uint8_t* rgba,

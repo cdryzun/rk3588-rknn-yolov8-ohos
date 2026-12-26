@@ -126,6 +126,15 @@ export class AssetExtractor {
     return await extractRawFile(context, preset.rawfilePath, "models", preset.fileName);
   }
 
+  static async extractLowLightModelToSandbox(context: common.UIAbilityContext): Promise<string> {
+    return await extractRawFile(
+      context,
+      "models/sci_medium_illum_320_rk3588_fp16.rknn",
+      "models",
+      "sci_medium_illum_320_rk3588_fp16.rknn"
+    );
+  }
+
   static async extractOcrAssetsToSandbox(context: common.UIAbilityContext): Promise<OcrAssetPaths> {
     const detPath = await extractRawFile(context, "models/ppocrv4_det_rk3588.rknn", "models", "ppocrv4_det_rk3588.rknn");
     const recPath = await extractRawFile(context, "models/ppocrv6_medium_rec_logits_rk3588.rknn", "models", "ppocrv6_medium_rec_logits_rk3588.rknn");

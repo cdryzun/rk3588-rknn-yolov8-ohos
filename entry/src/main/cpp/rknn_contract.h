@@ -21,6 +21,12 @@ enum class PreprocessBackend : int32_t {
     CPU_FALLBACK = 2,
 };
 
+enum class LowLightMode : int32_t {
+    OFF = 0,
+    AUTO = 1,
+    ON = 2,
+};
+
 struct LetterboxMeta {
     int src_w = 0;
     int src_h = 0;
@@ -45,12 +51,15 @@ struct InferenceResult {
     float preprocess_ms = 0.0f;
     float infer_ms = 0.0f;
     float postprocess_ms = 0.0f;
+    float enhance_ms = 0.0f;
+    float mean_luma = 0.0f;
+    bool lowlight_applied = false;
     PreprocessBackend backend = PreprocessBackend::UNKNOWN;
     std::vector<DetectionBox> detections;
     std::string error;
 };
 
-constexpr int kWireHeaderFloats = 6;
+constexpr int kWireHeaderFloats = 9;
 constexpr int kWireBoxFloats = 6;
 
 inline const char* CoreModeName(CoreMode mode) {
